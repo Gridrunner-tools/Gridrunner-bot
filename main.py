@@ -2502,6 +2502,8 @@ def _grid_crossed_buy_indices(grids, mid_idx, filled, previous_price, price):
 def _grid_sync_state(pair, gs, grids, mid_idx, filled, trailing_sell_active, trailing_high):
     """Sync per-pair grid state to state dict for dashboard display."""
     gp = state["grid_pairs"].get(pair, {})
+    # DISPLAY ONLY: the ladder's sell rungs, drawn on the dashboard. No exit is
+    # ever decided from this list - every lot carries its own sell_price.
     sell_points = sorted(gs.get("sell_points") or [])
     gp.update({
         "grid_levels": grids[:], "grid_buy_zone": grids[mid_idx+1], "grid_mid_idx": mid_idx,
@@ -2595,34 +2597,156 @@ def _grid_sell_rungs(price, spread, levels):
     return [round(start + i * SELL_SPACING_MULT * s, 4) for i in range(SELL_RUNG_COUNT)]
 
 
-def _sell_point_for_entry(sell_points, entry):
-    """The lowest live sell point above a lot's own entry price (None if none).
+def _grid_segment_spacings(gs):
+    """The buy spacing of every grid in the ladder, bottom segment first.
 
-    The sell points are a sorted set of prices, never a slot in a ladder, so a
-    lot sells at the lowest line above it whichever grid created that line.
+    The ladder is a stack of INDEPENDENT grids: each shift-down prepends a
+    brand-new grid whose buy rungs sit below the previous lowest one. A
+    segment's spacing comes from ITS OWN anchor (its top buy rung), so a later
+    grid never inherits an earlier grid's spacing.
     """
     try:
-        entry = float(entry or 0)
+        grids = [float(g) for g in (gs.get("grids") or [])]
+        levels = int(gs.get("levels", 5) or 5)
+        spread = float(gs.get("spread", 0) or 0)
+        mid = int(gs.get("mid_idx", _grid_mid_idx(levels)) or 0)
     except Exception:
-        return None
-    for sp in sell_points or []:
-        if sp > entry:
-            return sp
-    return None
+        return []
+    per = _grid_mid_idx(levels) + 1
+    if not grids or levels < 2 or spread <= 0 or per <= 0 or mid < 0:
+        return []
+    out = []
+    k = 0
+    while k * per <= mid:
+        top_i = min((k + 1) * per - 1, mid, len(grids) - 1)
+        anchor = grids[top_i]
+        if anchor > 0:
+            out.append((anchor, anchor * spread * 2 / levels))
+        k += 1
+    return out
 
 
-def _sellable_lots(filled, sell_points, price):
-    """Every held lot whose lowest sell point above its own entry is reached."""
+def _grid_buy_spacing_for_rung(gs, idx):
+    """The buy spacing of the grid whose buy rung `idx` triggered the buy."""
+    segs = _grid_segment_spacings(gs)
+    if not segs:
+        return 0.0
+    try:
+        levels = int(gs.get("levels", 5) or 5)
+        per = _grid_mid_idx(levels) + 1
+        idx = int(idx)
+    except Exception:
+        return segs[0][1]
+    if per <= 0 or idx < 0:
+        return segs[0][1]
+    k = idx // per
+    if k >= len(segs):
+        return segs[-1][1]
+    return segs[k][1]
+
+
+def _grid_buy_spacing_for_price(gs, price):
+    """The buy spacing of the grid whose buy band holds `price`.
+
+    Used for lots restored without a stored sell line: the lowest segment whose
+    anchor is at or above the entry, else the top segment.
+    """
+    segs = _grid_segment_spacings(gs)
+    if not segs:
+        return 0.0
+    try:
+        price = float(price)
+    except Exception:
+        price = 0.0
+    for anchor, s in segs:
+        if anchor >= price:
+            return s
+    return segs[-1][1]
+
+
+def _grid_sell_price_for_fill(gs, idx, fill_price):
+    """A buy's sell point belongs to that buy and is fixed at fill time:
+
+        sell_price = fill_price + SELL_SPACING_MULT x its own grid's buy spacing
+
+    Written once, never recomputed, re-derived, moved or rounded to a rung.
+    0.0 means "no line known": the lot is held, never sold.
+    """
+    try:
+        fill_price = float(fill_price)
+    except Exception:
+        return 0.0
+    if fill_price <= 0:
+        return 0.0
+    s = _grid_buy_spacing_for_rung(gs, idx)
+    if s <= 0:
+        return 0.0
+    return round(fill_price + SELL_SPACING_MULT * s, 2)
+
+
+def _sellable_lots(filled, price):
+    """Every held lot whose OWN fixed sell line has been reached.
+
+    Two lots never share a line: the line lives on the lot, written at fill
+    time. There is no shared pool of sell points any more.
+    """
     out = set()
+    try:
+        price = float(price)
+    except Exception:
+        return out
     for idx, lot in (filled or {}).items():
+        try:
+            line = float((lot or {}).get("sell_price") or 0)
+        except Exception:
+            continue
+        if line > 0 and price >= line:
+            out.add(idx)
+    return out
+
+
+def _migrate_lot_sell_lines(gs, pair=None):
+    """Lots held before per-lot sell lines existed get theirs ONCE, derived from
+    the grid their entry belongs to, then persisted. Never recomputed again."""
+    filled = gs.get("filled") or {}
+    if not filled:
+        return 0
+    positions = state.get("positions") or []
+    derived = 0
+    for idx, lot in list(filled.items()):
+        if not isinstance(lot, dict):
+            continue
+        try:
+            have = float(lot.get("sell_price") or 0)
+        except Exception:
+            have = 0.0
         try:
             entry = float(lot.get("price") or 0)
         except Exception:
+            entry = 0.0
+        if have > 0 or entry <= 0:
             continue
-        line = _sell_point_for_entry(sell_points, entry)
-        if line is not None and price >= line:
-            out.add(idx)
-    return out
+        s = _grid_buy_spacing_for_price(gs, entry)
+        if s <= 0:
+            continue
+        line = round(entry + SELL_SPACING_MULT * s, 2)
+        lot["sell_price"] = line
+        for p in positions:
+            if not isinstance(p, dict) or (p.get("strategy") or "Grid") != "Grid":
+                continue
+            try:
+                same = (p.get("grid") == idx) or abs(float(p.get("price") or 0) - entry) < 1e-9
+            except Exception:
+                same = False
+            if same:
+                p["sell_price"] = line
+        derived += 1
+        log("[%s] LOT SELL LINE (migrated): bought $%.2f -> sells at $%.2f (5 x $%.2f spacing)"
+            % (pair or state.get("pair", "?"), entry, line, s), "INFO")
+    if derived:
+        log("[%s] %d held lot(s) now own their fixed sell line"
+            % (pair or state.get("pair", "?"), derived), "INFO")
+    return derived
 
 
 def _grid_extend_down(gs, price):
@@ -2824,13 +2948,18 @@ def _apply_restore(pair, gs):
         if price <= 0 or amt <= 0:
             continue
         key = LOT_KEY_OFFSET - n
-        filled[key] = {"price": price, "amount": amt}
-        restored.append({"price": price, "amount": amt, "grid": key, "strategy": "Grid"})
+        try:
+            line = float(p.get("sell_price") or 0)
+        except Exception:
+            line = 0.0
+        filled[key] = {"price": price, "amount": amt, "sell_price": line}
+        restored.append({"price": price, "amount": amt, "grid": key, "sell_price": line, "strategy": "Grid"})
     if not filled:
         return 0
     gs["filled"] = filled
     gs["seeded"] = True          # never place a fresh base buy over restored lots
     state["positions"] = restored
+    _migrate_lot_sell_lines(gs, pair)
     _restore_cache["applied"].add(pair)
     cost = sum(l["price"] * l["amount"] for l in restored)
     snap_age = None
@@ -2916,7 +3045,8 @@ def _saved_lots(saved):
             continue
         if price <= 0 or amt <= 0:
             continue
-        lots.append({"price": price, "amount": amt, "strategy": "Grid"})
+        lots.append({"price": price, "amount": amt,
+                     "sell_price": p.get("sell_price") or 0.0, "strategy": "Grid"})
     if lots:
         return lots
     for gs in (saved.get("grid_pairs") or {}).values():
@@ -2928,7 +3058,9 @@ def _saved_lots(saved):
                 continue
             if price <= 0 or amt <= 0:
                 continue
-            lots.append({"price": price, "amount": amt, "strategy": "Grid"})
+            lots.append({"price": price, "amount": amt,
+                         "sell_price": (lot or {}).get("sell_price") or 0.0,
+                         "strategy": "Grid"})
     return lots
 
 
@@ -2970,7 +3102,9 @@ def _bootstrap_state():
             restored = []
             for n, lot in enumerate(lots):
                 restored.append({"price": lot["price"], "amount": lot["amount"],
-                                 "grid": LOT_KEY_OFFSET - n, "strategy": "Grid"})
+                                 "grid": LOT_KEY_OFFSET - n,
+                                 "sell_price": lot.get("sell_price") or 0.0,
+                                 "strategy": "Grid"})
             state["positions"] = restored
             # Hand the lots to the normal restore path, so the ladder built on
             # the next tick adopts them (seeded: no fresh base buy on top).
@@ -3060,10 +3194,11 @@ def _execute_base_buy_if_needed(pair, gs, price, paper=None):
 
             base_amt = round(size / price, 6)
             if place_order(pair, "buy", base_amt, grid_idx=cell, paper=paper):
-                gs["filled"][cell] = {"price": price, "amount": base_amt}
-                state["positions"].append({"price": price, "amount": base_amt, "grid": cell, "strategy": "Grid"})
+                base_line = _grid_sell_price_for_fill(gs, cell, price)
+                gs["filled"][cell] = {"price": price, "amount": base_amt, "sell_price": base_line}
+                state["positions"].append({"price": price, "amount": base_amt, "grid": cell, "sell_price": base_line, "strategy": "Grid"})
                 record_trade("GRID-BUY", price, base_amt, pair=pair)
-                log(f"[{pair}] BASE BUY {base_amt} @ ${price} (grid start)")
+                log(f"[{pair}] BASE BUY {base_amt} @ ${price} (grid start) - own sell line ${base_line}")
                 send_telegram("🟢 <b>BUY</b> "+pair+"\nLevel: "+str(cell)+"\nPrice: $"+str(round(price,2))+"\nAmount: "+str(round(base_amt,6))+"\nMode: "+("LIVE" if not state["paper_trading"] else "PAPER"))
                 _grid_sync_state(pair, gs, gs["grids"], gs["mid_idx"], gs["filled"], gs["trailing_sell_active"], gs["trailing_high"])
                 gs["seeded"] = True
@@ -3108,6 +3243,7 @@ def run_grid(sid=None):
             for pair in list(state["active_pairs"]):
                 gs = state["grid_pairs"].get(pair)
                 if not gs: continue
+                _migrate_lot_sell_lines(gs, pair)
                 grids = gs["grids"]; mid_idx = gs["mid_idx"]; filled = gs["filled"]
                 trailing_pct = state["config"].get("trailing_pct", 0.5); trailing_high = gs["trailing_high"]
                 trailing_sell_active = gs["trailing_sell_active"]
@@ -3205,10 +3341,11 @@ def run_grid(sid=None):
                                 if should_buy:
                                     amt = round(size*dip_mult/price,6)
                                     if place_order(pair,"buy",amt, grid_idx=i, paper=paper):
-                                        filled[i]={"price":price,"amount":amt}
-                                        state["positions"].append({"price":price,"amount":amt,"grid":i,"strategy":"Grid"})
+                                        own_line = _grid_sell_price_for_fill(gs, i, price)
+                                        filled[i]={"price":price,"amount":amt,"sell_price":own_line}
+                                        state["positions"].append({"price":price,"amount":amt,"grid":i,"sell_price":own_line,"strategy":"Grid"})
                                         record_trade("GRID-BUY",price,amt, pair=pair)
-                                        log("["+pair+"] BUY level "+str(i)+" @ $"+str(round(price,2))+(" (low $"+str(round(trailing_low,2))+" +"+str(trailing_pct)+"% bounce)" if dip_occurred else " (no dip)"))
+                                        log("["+pair+"] BUY level "+str(i)+" @ $"+str(round(price,2))+(" (low $"+str(round(trailing_low,2))+" +"+str(trailing_pct)+"% bounce)" if dip_occurred else " (no dip)")+" | own sell line $"+str(own_line))
                                         send_telegram("🟢 <b>BUY</b> "+state["pair"]+"\nLevel: "+str(i)+"\nPrice: $"+str(round(price,2))+"\nAmount: "+str(round(amt,6))+"\nMode: "+("LIVE" if not state["paper_trading"] else "PAPER"))
                                         trailing_buy_active = False
                                         trailing_low = 0.0
@@ -3252,10 +3389,27 @@ def run_grid(sid=None):
                         # sell point - 5x the buy spacing above its own entry, fixed
                         # for good. Trailing can add a further exit above that line,
                         # never below it and never at a loss.
-                        _sellable = _sellable_lots(filled, sell_points, price)
+                        _sellable = _sellable_lots(filled, price)
                         if trailing_sell_active and price <= trailing_high * (1 - trailing_pct / 100):
                                 _sell_cell = i if (not is_buy_zone) else (mid_idx + 1)
-                                _sellable |= set(_grid_sell_indices(filled, _sell_cell, levels))
+                                for _ti in _grid_sell_indices(filled, _sell_cell, levels):
+                                    _tlot = filled.get(_ti) or {}
+                                    try:
+                                        _tline = float(_tlot.get("sell_price") or 0)
+                                        _tentry = float(_tlot.get("price") or 0)
+                                    except Exception:
+                                        _tline = 0.0; _tentry = 0.0
+                                    if _tline > 0 and price >= _tline:
+                                        _sellable.add(_ti)
+                                    elif price <= _tentry:
+                                        # Trailing fired on a lot still at/below cost:
+                                        # HOLD it and disarm trailing (no log spam).
+                                        log(f"[{pair}] Take-profit/trailing-sell pullback to ${price:.2f} <= entry cost ${_tentry:.2f} for level {_ti}. HOLDING.", "WARN")
+                                        trailing_sell_active = False
+                                        trailing_high = 0.0
+                                        state["grid_trailing_active"] = False
+                                        state["grid_trailing_high"] = 0.0
+                                        break
                         if _sellable:
                                 for buy_idx in sorted(_sellable):
                                     amt = filled[buy_idx]["amount"]
@@ -3379,10 +3533,11 @@ def run_grid(sid=None):
 
                             gap_amt = round(size / price, 6)
                             if place_order(pair, "buy", gap_amt, grid_idx=gap_i, paper=paper):
-                                filled[gap_i] = {"price": price, "amount": gap_amt}
-                                state["positions"].append({"price": price, "amount": gap_amt, "grid": gap_i, "strategy": "Grid"})
+                                own_line = _grid_sell_price_for_fill(gs, gap_i, price)
+                                filled[gap_i] = {"price": price, "amount": gap_amt, "sell_price": own_line}
+                                state["positions"].append({"price": price, "amount": gap_amt, "grid": gap_i, "sell_price": own_line, "strategy": "Grid"})
                                 record_trade("GRID-BUY-GAP", price, gap_amt, pair=pair)
-                                log(f"[{pair}] GAP-FILL-RECOVERY BUY level {gap_i} @ ${price:.2f}", "WARN")
+                                log(f"[{pair}] GAP-FILL-RECOVERY BUY level {gap_i} @ ${price:.2f} - own sell line ${own_line}", "WARN")
 
                         # Reset drop-through state
                         drop_through_active = False
@@ -3410,10 +3565,11 @@ def run_grid(sid=None):
 
                             gap_amt = round(size / price, 6)
                             if place_order(pair, "buy", gap_amt, grid_idx=gap_i, paper=paper):
-                                filled[gap_i] = {"price": price, "amount": gap_amt}
-                                state["positions"].append({"price": price, "amount": gap_amt, "grid": gap_i, "strategy": "Grid"})
+                                own_line = _grid_sell_price_for_fill(gs, gap_i, price)
+                                filled[gap_i] = {"price": price, "amount": gap_amt, "sell_price": own_line}
+                                state["positions"].append({"price": price, "amount": gap_amt, "grid": gap_i, "sell_price": own_line, "strategy": "Grid"})
                                 record_trade("GRID-BUY-GAP", price, gap_amt, pair=pair)
-                                log(f"[{pair}] 'UPWARD' GAP-FILL BUY level {gap_i} @ ${price:.2f}", "WARN")
+                                log(f"[{pair}] 'UPWARD' GAP-FILL BUY level {gap_i} @ ${price:.2f} - own sell line ${own_line}", "WARN")
 
                 # Save state variables in gs dict
                 gs["last_price"] = price
@@ -5799,9 +5955,11 @@ function refresh() {
 
         var dist = curPrice > 0 ? (gl[i] - curPrice) : 0;
         var distStr = dist > 0 ? "+$" + dist.toFixed(0) : dist < 0 ? "-$" + Math.abs(dist).toFixed(0) : "—";
-        var status = isFilled ? "✅ $" + filled[i].price.toFixed(0) : isCur ? "← Current" : isBuyZone ? "Buy Zone" : "Waiting";
-        if (isFilled && trailActive && isBuyZone) status = "✅ Trailing...";
-        if (isFilled && !trailActive && isBuyZone) status = "✅ Filled";
+        var sellLine = (isFilled && filled[i].sell_price) ? filled[i].sell_price : 0;
+        var lineTxt = sellLine ? " → $" + sellLine.toFixed(2) : "";
+        var status = isFilled ? ("✅ $" + filled[i].price.toFixed(0) + lineTxt) : isCur ? "← Current" : isBuyZone ? "Buy Zone" : "Waiting";
+        if (isFilled && trailActive && isBuyZone) status = "✅ Trailing" + lineTxt;
+        if (isFilled && !trailActive && isBuyZone) status = "✅ Filled" + lineTxt;
         html += '<div style="display:grid;grid-template-columns:80px 80px 80px 1fr 80px;gap:4px;align-items:center;padding:5px 8px;border-radius:4px;margin-bottom:2px;font-size:12px;background:' + bgColor + ';border-left:2px solid ' + borderColor + '">';
         html += '<span style="font-weight:600;color:' + zoneColor + ';font-size:9px;text-transform:uppercase">' + zone + '</span>';
         html += '<span style="font-family:monospace;font-weight:600">$' + gl[i].toFixed(2) + '</span>';

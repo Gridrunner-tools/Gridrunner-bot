@@ -134,9 +134,7 @@ def test_a_day_old_lot_lands_on_the_fresh_ladder_at_its_own_entry():
             entries = sorted(round(v["price"], 4) for v in gs["filled"].values())
             assert entries == [44460.2526, 53150.10, 79779.4039], entries
             for lot in gs["filled"].values():
-                line = main._sell_point_for_entry(gs["sell_points"], lot["price"])
-                if line is not None:
-                    assert line > lot["price"], (line, lot["price"])
+                assert lot["sell_price"] > lot["price"], (lot["sell_price"], lot["price"])
             keys = {p["grid"] for p in main.state["positions"]}
             assert keys == set(gs["filled"].keys()), (keys, set(gs["filled"]))
         finally:
