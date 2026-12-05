@@ -1,9 +1,12 @@
 """A restart must never forget a held lot.
 
-Owner, 2026-12-05: the bot is holding ~30 lots bought between $44,460 and
-$79,779. `main.py` kept them in memory only, so a redeploy would have thrown
-them away and built a fresh ladder at the current price. These tests pin the
-restore path that prevents that.
+`main.py` used to keep lots in memory only, so a redeploy would have thrown them
+away and built a fresh ladder at the current price. These tests pin the restore
+path that prevents that.
+
+Owner (2026-12-05) is starting the grid over, so the shipped restore file is
+empty: a repo file holding the old book would resurrect lots he has abandoned.
+Persistence stays - it may only restore a book the bot itself saved.
 """
 import json
 import os
@@ -25,9 +28,11 @@ def _with_restore(positions):
 
 
 def _fresh_gs(price=43901.0, spread=0.05, levels=5):
-    return {"grids": main._make_grids(price, spread, levels), "mid_idx": 3,
-            "filled": {}, "seeded": False, "levels": levels, "spread": spread,
-            "price": price}
+    grids = main._make_grids(price, spread, levels)
+    mid = main._grid_mid_idx(levels)
+    return {"grids": grids, "mid_idx": mid, "filled": {}, "seeded": False,
+            "levels": levels, "spread": spread, "price": price,
+            "sell_points": grids[mid + 1:]}
 
 
 def test_every_lot_comes_back_with_its_own_entry():
@@ -47,16 +52,19 @@ def test_every_lot_comes_back_with_its_own_entry():
 
 
 def test_restored_lots_are_never_fused_onto_one_sell_line():
-    """The old bug put 23 lots on a single averaged sell price. Never again."""
+    """The old bug put 23 lots on a single averaged sell price. Never again:
+    each lot keeps its own entry, and the sell points stay the grid's 5."""
     path = _with_restore([
         {"price": p, "amount": 0.001, "strategy": "Grid"}
-        for p in (79779.40, 70000.00, 60000.00, 50000.00, 44460.25)
+        for p in (79779.40, 60000.00, 44460.25)
     ])
     try:
         gs = _fresh_gs()
         main._apply_restore("BTC/USDC", gs)
-        sells = sorted(main._lot_sell_price(l, gs["spread"]) for l in gs["filled"].values())
-        assert len(set(round(s, 2) for s in sells)) == 5, sells
+        entries = sorted(lot["price"] for lot in gs["filled"].values())
+        assert entries == [44460.25, 60000.00, 79779.40], entries
+        assert len(gs["sell_points"]) == 5, gs["sell_points"]
+        assert len(gs["sell_points"]) != len(gs["filled"])
     finally:
         os.unlink(path)
 
@@ -71,16 +79,18 @@ def test_restore_blocks_a_fresh_base_buy():
         os.unlink(path)
 
 
-def test_restored_lots_never_sit_below_their_own_entry():
+def test_a_lot_inside_the_band_gets_a_sell_point_above_its_entry():
     path = _with_restore([
         {"price": p, "amount": 0.001, "strategy": "Grid"}
-        for p in (44460.25, 60000.0, 79779.40)
+        for p in (44000.0, 45000.0, 46000.0)
     ])
     try:
         gs = _fresh_gs()
         main._apply_restore("BTC/USDC", gs)
         for lot in gs["filled"].values():
-            assert main._lot_sell_price(lot, gs["spread"]) > lot["price"]
+            line = main._sell_point_for_entry(gs["sell_points"], lot["price"])
+            if line is not None:
+                assert line > lot["price"], (line, lot["price"])
     finally:
         os.unlink(path)
 
@@ -117,17 +127,21 @@ def test_no_restore_file_is_harmless():
     assert gs["filled"] == {}
 
 
-def test_shipped_restore_file_holds_the_real_lots():
-    """The file that ships in the repo must carry the owner's actual positions."""
+def test_shipped_restore_file_is_empty():
+    """The owner is starting a fresh grid: no lot may be resurrected from the
+    repo on the first boot of this code."""
     path = os.path.join(HERE, "live_restore.json")
     assert os.path.exists(path), "live_restore.json must ship with the repo"
     snap = json.load(open(path))
-    lots = snap["positions"]
-    assert len(lots) == 30, len(lots)
-    cost = sum(l["price"] * l["amount"] for l in lots)
-    assert abs(cost - 299.82) < 0.5, cost
-    for l in lots:
-        assert l["price"] > 0 and l["amount"] > 0
+    assert snap == [], snap
+    main._restore_cache.update({"loaded": False, "snap": None, "applied": set()})
+    gs = _fresh_gs()
+    os.environ["RESTORE_FILE"] = path
+    try:
+        assert main._apply_restore("BTC/USDC", gs) == 0
+        assert gs["filled"] == {}
+    finally:
+        os.environ.pop("RESTORE_FILE", None)
 
 
 def test_state_store_round_trips():

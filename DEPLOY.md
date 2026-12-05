@@ -1,56 +1,46 @@
-# Deploying the sell-point fix
+# Deploying the sell-lines-per-rung fix
 
-This branch (`fix/sell-points-never-move`) fixes two things:
+This branch (`fix/sell-lines-per-rung`) replaces the per-lot sell line of #159
+with the grid the owner asked for on 2026-12-05:
 
-1. **Sell points never move.** A lot's sell point is derived from its own entry
-   price — `entry x (1 + 5 x spread)` — and is never stored on the ladder, so no
-   shift or re-centre can move it. At the owner's 5.044% spread that is +25.2%.
-2. **A restart no longer forgets a held lot.** `state_store.py` saves the ladder
-   and every lot; `live_restore.json` carries the owner's 30 open lots into the
-   first boot of the new code.
+> "This will be starting a fresh grid. I want the same number of rungs. An
+> initial, 5 buys and 5 sells..the sells spaced 5x further apart than the buys"
+
+1. **A fresh grid is 5 buy rungs + 5 sell rungs at 5x the buy spacing.** At
+   P = $43,238 / 5% / 9 levels the sell lines are 45,399 / 47,801 / 50,203 /
+   52,605 / 55,007 — five lines, not 28.
+2. **The sell rungs are the sell points.** A lot sells at the lowest sell point
+   above its own entry price, whichever grid created that point. Nothing ever
+   sells below its own entry.
+3. **Down-shift is extend-only.** It adds buy rungs below the lowest buy rung
+   plus that grid's own 5 sell points; no existing rung, buy or sell, is moved
+   or re-priced. Every original sell point stays byte-identical.
+4. **Up-shift past the top sell point starts a clean grid at the new price.**
+   A lot still held keeps its own sell point.
+5. **`live_restore.json` is `[]`** — the owner is starting over, so no old lot
+   is resurrected. Persistence (`state_store.py`) stays and may only restore a
+   book the bot itself saved.
 
 ## What happens on the first boot after this deploys
 
-The log must show:
+The log shows a fresh ladder, the base buy, and then the 5 sell lines:
 
 ```
-[state_store] ...
-[<PAIR>] RESTORED 30 open lot(s), cost $299.82 - each keeps its own entry and its own permanent sell point
+[<PAIR>] Grid initialized for BTC/USDC: [...]
+[<PAIR>] BASE BUY ... @ $<price> (grid start)
 ```
 
-That line is the acceptance check. If it is missing, or the count is not 30, the
-bot is **not** holding the owner's positions — stop it before it trades.
+There must be **no** `RESTORED 30 open lot(s)` line: the shipped restore file is
+empty, so the bot starts flat and buys its base lot at the current price.
 
 ## Before deploying
 
-- `live_restore.json` holds the 30 lots as of the 2026-12-05 snapshot
-  (`live_state2.json`): entries $44,460.25–$79,779.40, cost $299.82.
-  If the live bot bought or sold anything after that snapshot, regenerate the
-  file from the current `/state` before deploying, or the bot will come up
-  holding a stale set.
-
-## After deploying
-
-Set `DATABASE_URL` on Render (any Postgres URL). Without it `state_store` falls
-back to `/tmp`, which dies with the container — the *second* restart would then
-fall back to `live_restore.json` and could resurrect lots that had already sold.
-
-## What the owner gets
-
-Every lot sells at its own line, never below its entry. If all 30 sell:
-
-| | |
-|---|---|
-| Cost of the lots | $299.82 |
-| Proceeds at each lot's own line | $375.44 |
-| **Profit** | **+$75.62** |
-
-Cheapest lot sells at **$55,673**; the deepest (bought at $79,779.40) sells at
-**$99,900**. Under the old fused mapping the same book ended at **−$16.41**.
+- `DATABASE_URL` should be set on Render (any Postgres URL). Without it
+  `state_store` falls back to `/tmp`, which dies with the container.
 
 ## Tests
 
 `python3 run_all_tests.py` — all suites pass. The two that matter:
 
-- `test_grid_sell_points_never_move.py` (11 tests)
+- `test_grid_sell_points_never_move.py` (12 tests)
 - `test_grid_restore_never_forgets_lots.py` (9 tests)

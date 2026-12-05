@@ -2447,14 +2447,17 @@ def run_dca():
         time.sleep(60)
 
 def _make_grids(price, spread, levels):
-    mid_idx = (levels + 1) // 2
+    """The fresh grid: buy rungs below the price, then the sell rungs above.
+
+    Owner (2026-12-05): "an initial, 5 buys and 5 sells..the sells spaced 5x
+    further apart than the buys". The buy side is unchanged - same s, same
+    levels - only the sell side becomes SELL_RUNG_COUNT rungs at
+    SELL_SPACING_MULT x the buy spacing, instead of 4 rungs at 2x.
+    """
+    mid_idx = _grid_mid_idx(levels)
     s = price * spread * 2 / levels
-    grids = []
-    for i in range(levels + 1):
-        if i <= mid_idx:
-            grids.append(round(price * (1 - spread) + i * s, 4))
-        else:
-            grids.append(round(price * (1 - spread) + mid_idx * s + (i - mid_idx) * 2 * s, 4))
+    grids = [round(price * (1 - spread) + i * s, 4) for i in range(mid_idx + 1)]
+    grids += _grid_sell_rungs(price, spread, levels)
     return grids
 
 def _init_grid_pair(pair):
@@ -2476,9 +2479,10 @@ def _init_grid_pair(pair):
                     spread = min(spread * (1 + vol * 10), spread * 3)  # max 3x
         except Exception: pass
     grids = _make_grids(price, spread, levels)
-    mid_idx = len(grids) // 2
+    mid_idx = _grid_mid_idx(levels)
     return {
         "grids": grids, "mid_idx": mid_idx, "filled": {},
+        "sell_points": grids[mid_idx + 1:],
         "trailing_pct": 0.5, "trailing_high": 0.0, "trailing_sell_active": False,
         "trailing_low": 0.0, "trailing_buy_active": False, "dip_occurred": False,
         "price": price, "previous_price": None, "levels": levels, "spread": spread,
@@ -2497,11 +2501,13 @@ def _grid_crossed_buy_indices(grids, mid_idx, filled, previous_price, price):
 def _grid_sync_state(pair, gs, grids, mid_idx, filled, trailing_sell_active, trailing_high):
     """Sync per-pair grid state to state dict for dashboard display."""
     gp = state["grid_pairs"].get(pair, {})
+    sell_points = sorted(gs.get("sell_points") or [])
     gp.update({
         "grid_levels": grids[:], "grid_buy_zone": grids[mid_idx+1], "grid_mid_idx": mid_idx,
         "grid_filled": {k: v for k, v in filled.items()},
         "grid_trailing_active": trailing_sell_active, "grid_trailing_high": trailing_high,
         "grids": grids[:], "filled": filled, "mid_idx": mid_idx,
+        "grid_sell_points": sell_points,
         "trailing_sell_active": trailing_sell_active, "trailing_high": trailing_high,
     })
     state["grid_pairs"][pair] = gp
@@ -2510,6 +2516,7 @@ def _grid_sync_state(pair, gs, grids, mid_idx, filled, trailing_sell_active, tra
         state["grid_levels"] = grids[:]
         state["grid_buy_zone"] = grids[mid_idx+1]
         state["grid_mid_idx"] = mid_idx
+        state["grid_sell_points"] = sell_points
         state["grid_filled"] = filled
         state["grid_trailing_active"] = trailing_sell_active
         state["grid_trailing_high"] = trailing_high
@@ -2519,9 +2526,11 @@ def _grid_sell_indices(filled, grid_idx, levels):
 
     With the boundary shifted up by one, the first sell cell is mid_idx + 1.
     """
-    mid_idx = levels // 2 + (levels % 2)
+    mid_idx = _grid_mid_idx(levels)
     first_sell_idx = mid_idx + 1
-    if grid_idx < first_sell_idx or grid_idx >= levels or not filled:
+    # The sell band now runs from mid_idx+1 all the way to the top of the
+    # ladder (SELL_RUNG_COUNT rungs), so there is no upper bound on grid_idx.
+    if grid_idx < first_sell_idx or not filled:
         return []
     ordered = sorted(filled)
     if grid_idx == first_sell_idx:
@@ -2559,68 +2568,133 @@ def _grid_rekey_positions(positions, index_map):
 
 MAX_GRID_LEVELS = 200
 SELL_SPACING_MULT = 5.0
+SELL_RUNG_COUNT = 5
 
-def _lot_sell_price(lot, spread):
-    """A lot's PERMANENT sell point: 5x the buy spacing above its own entry.
 
-    Owner rule (2026-12-05): the sell zone sits at 5x the space of the buy zone,
-    and neither the original sell points nor any created by a later shift ever
-    move. Because this is a pure function of the lot's own entry price - and a
-    held lot's entry price is never rewritten - the sell point cannot move, no
-    matter how many grids a crash makes the bot create.
+def _grid_mid_idx(levels):
+    """Index of the highest BUY level: levels 0..mid_idx buy, the rest sell."""
+    return (levels + 1) // 2
+
+
+def _grid_sell_rungs(price, spread, levels):
+    """The SELL_RUNG_COUNT sell rungs above the buy band, 5x the buy spacing.
+
+    Owner (2026-12-05): "5 sells..the sells spaced 5x further apart than the
+    buys". At P = $43,238 / 5% / 9 levels that is 45,399 / 47,801 / 50,203 /
+    52,605 / 55,007 - five lines, not 28.
     """
     try:
-        entry = float(lot.get("price") or 0)
-        s = float(spread or 0)
+        price = float(price); spread = float(spread); levels = int(levels)
     except Exception:
-        return 0.0
-    if entry <= 0 or s <= 0:
-        return 0.0
-    return entry * (1.0 + SELL_SPACING_MULT * s)
+        return []
+    if price <= 0 or spread <= 0 or levels < 2:
+        return []
+    s = price * spread * 2 / levels
+    start = price * (1 + spread)
+    return [round(start + i * SELL_SPACING_MULT * s, 4) for i in range(SELL_RUNG_COUNT)]
+
+
+def _sell_point_for_entry(sell_points, entry):
+    """The lowest live sell point above a lot's own entry price (None if none).
+
+    The sell points are a sorted set of prices, never a slot in a ladder, so a
+    lot sells at the lowest line above it whichever grid created that line.
+    """
+    try:
+        entry = float(entry or 0)
+    except Exception:
+        return None
+    for sp in sell_points or []:
+        if sp > entry:
+            return sp
+    return None
+
+
+def _sellable_lots(filled, sell_points, price):
+    """Every held lot whose lowest sell point above its own entry is reached."""
+    out = set()
+    for idx, lot in (filled or {}).items():
+        try:
+            entry = float(lot.get("price") or 0)
+        except Exception:
+            continue
+        line = _sell_point_for_entry(sell_points, entry)
+        if line is not None and price >= line:
+            out.add(idx)
+    return out
 
 
 def _grid_extend_down(gs, price):
-    """Extend the ladder downwards until `price` sits inside it.
+    """A downward shift is EXTEND-ONLY: it adds a grid's worth of buy rungs
+    below the lowest buy rung, plus that grid's own sell rungs.
 
-    OWNER RULE: shifting never re-prices a held lot. Every existing level keeps
-    its exact price, so every held lot keeps its exact sell point. Only the
-    index labels move (by the number of levels added), which is bookkeeping.
-    Returns the index delta applied (0 = nothing to do).
+    Owner (2026-12-05): "It better dynamically shift down (leaving the original
+    sell points IN PLACE". Not one existing rung - buy or sell - is moved,
+    re-priced, renumbered, remapped or merged; only index labels shift, which
+    is bookkeeping. Every sell point that existed before is byte-identical
+    afterwards, however many shifts happen.
+    Returns the number of buy rungs added (0 = nothing to do).
     """
     grids = gs.get("grids") or []
     if len(grids) < 2:
         return 0
-    step = grids[1] - grids[0]
-    if step <= 0:
+    levels = int(gs.get("levels", 5) or 5)
+    spread = float(gs.get("spread", 0) or 0)
+    mid = _grid_mid_idx(levels)
+    fresh = _make_grids(price, spread, levels)
+    if not fresh:
         return 0
-    new = list(grids); delta = 0
-    while price < new[0] and len(new) < MAX_GRID_LEVELS:
-        new.insert(0, round(new[0] - step, 4)); delta += 1
-    if not delta:
+    new_buys = [g for g in fresh[:mid + 1] if g < grids[0]]
+    if not new_buys:
         return 0
-    gs["grids"] = new
-    gs["mid_idx"] = int(gs.get("mid_idx", len(grids) // 2)) + delta
+    if len(grids) + len(new_buys) > MAX_GRID_LEVELS:
+        return 0
+    delta = len(new_buys)
+    gs["grids"] = new_buys + list(grids)
+    gs["mid_idx"] = int(gs.get("mid_idx", mid)) + delta
     gs["filled"] = {int(k) + delta: v for k, v in (gs.get("filled") or {}).items()}
+    gs["sell_points"] = sorted(set(gs.get("sell_points") or []) | set(fresh[mid + 1:]))
     return delta
 
-def _grid_extend_up(gs, price):
-    """Extend the sell zone upwards until `price` sits inside the ladder.
+def _grid_fresh_at(gs, price):
+    """An UPWARD shift past the top sell point: start a clean grid at the new
+    price - a new initial buy, new buy rungs below it and SELL_RUNG_COUNT new
+    sell rungs above it at 5x the buy spacing.
 
-    Existing levels are untouched, so held lots keep their sell points.
+    Everything has normally sold on the way up, so the book is flat here. A lot
+    still held keeps its own sell point: an up-shift never moves one either.
     """
-    grids = gs.get("grids") or []
-    if len(grids) < 2:
-        return 0
-    step = grids[-1] - grids[-2]
-    if step <= 0:
-        return 0
-    new = list(grids); added = 0
-    while price > new[-1] and len(new) < MAX_GRID_LEVELS:
-        new.append(round(new[-1] + step, 4)); added += 1
-    if not added:
-        return 0
-    gs["grids"] = new
-    return added
+    levels = int(gs.get("levels", 5) or 5)
+    spread = float(gs.get("spread", 0) or 0)
+    grids = _make_grids(price, spread, levels)
+    if not grids:
+        return []
+    mid = _grid_mid_idx(levels)
+    held = gs.get("filled") or {}
+    keep = list(gs.get("sell_points") or []) if held else []
+    gs["grids"] = grids
+    gs["mid_idx"] = mid
+    gs["sell_points"] = sorted(set(grids[mid + 1:]) | set(keep))
+    return grids
+
+def _grid_detach_lots(gs, positions=None):
+    """After a fresh ladder the held lots are no longer a rung, so give each
+    its own key below LOT_KEY_OFFSET: it cannot collide with a new buy cell
+    (which would block that rung from ever buying again)."""
+    filled = gs.get("filled") or {}
+    if not filled:
+        return {}
+    remap, new = {}, {}
+    for n, (old_key, lot) in enumerate(sorted(
+            filled.items(), key=lambda kv: float(kv[1].get("price") or 0))):
+        key = LOT_KEY_OFFSET - n
+        remap[old_key] = key
+        new[key] = lot
+    gs["filled"] = new
+    for p in (positions if positions is not None else state.get("positions", [])) or []:
+        if p.get("strategy") == "Grid" and p.get("grid") in remap:
+            p["grid"] = remap[p["grid"]]
+    return remap
 
 def _grid_shift_positions(positions, delta):
     """Re-key Grid position bookkeeping after the ladder grew downwards."""
@@ -2851,6 +2925,7 @@ def run_grid(sid=None):
                 trailing_sell_active = gs["trailing_sell_active"]
                 trailing_low = gs["trailing_low"]; trailing_buy_active = gs["trailing_buy_active"]
                 dip_occurred = gs["dip_occurred"]; levels = gs["levels"]; spread = gs["spread"]
+                sell_points = gs.get("sell_points") or []
 
                 price = get_price(pair)
                 previous_price = gs.get("previous_price")
@@ -2879,8 +2954,10 @@ def run_grid(sid=None):
                     if not filled:
                         # Nothing held: a fresh ladder around price is safe.
                         grids = _make_grids(price, spread, levels)
-                        mid_idx = len(grids) // 2
+                        mid_idx = _grid_mid_idx(levels)
                         gs["grids"] = grids; gs["mid_idx"] = mid_idx
+                        gs["sell_points"] = grids[mid_idx + 1:]
+                        sell_points = gs["sell_points"]
                         trailing_sell_active = False; trailing_high = 0.0
                         trailing_buy_active = False; trailing_low = 0.0; dip_occurred = False
                         state["partial_positions"] = {}
@@ -2889,18 +2966,23 @@ def run_grid(sid=None):
                         _execute_base_buy_if_needed(pair, gs, price)
                         filled = gs["filled"]
                     elif price < grids[0]:
+                        # Down-shift: extend the buy side, move no sell point.
                         delta = _grid_extend_down(gs, price)
                         if delta:
                             grids = gs["grids"]; mid_idx = gs["mid_idx"]; filled = gs["filled"]
+                            sell_points = gs.get("sell_points") or []
                             _grid_shift_positions(state.get("positions", []), delta)
-                            log("["+pair+"] Ladder extended DOWN "+str(delta)+" level(s) at $"
-                                +str(round(price,2))+": new buys below, every held lot keeps its entry and sell point")
+                            log("["+pair+"] Ladder extended DOWN "+str(delta)+" buy rung(s) at $"
+                                +str(round(price,2))+": new buys below, every sell point stays where it is")
                     elif price > grids[-1]:
-                        added = _grid_extend_up(gs, price)
-                        if added:
-                            grids = gs["grids"]; filled = gs["filled"]
-                            log("["+pair+"] Sell zone extended UP "+str(added)+" level(s) at $"
-                                +str(round(price,2))+": every held lot keeps its entry and sell point")
+                        # Up-shift past the top sell point: a clean grid here.
+                        _grid_fresh_at(gs, price)
+                        _grid_detach_lots(gs, state.get("positions", []))
+                        grids = gs["grids"]; mid_idx = gs["mid_idx"]; filled = gs["filled"]
+                        sell_points = gs.get("sell_points") or []
+                        log("["+pair+"] Price cleared the top sell point at $"+str(round(price,2))
+                            +": fresh grid, "+str(SELL_RUNG_COUNT)+" sell rungs at "
+                            +str(SELL_SPACING_MULT)+"x the buy spacing")
                 # Compute crossings against the final grid, after any recentering.
                 # Downward movement defers buys until a later upward tick.
                 moving_up = previous_price is None or price >= previous_price
@@ -2982,8 +3064,7 @@ def run_grid(sid=None):
                         # sell point - 5x the buy spacing above its own entry, fixed
                         # for good. Trailing can add a further exit above that line,
                         # never below it and never at a loss.
-                        _sellable = set(_idx for _idx, _lot in filled.items()
-                                        if price >= _lot_sell_price(_lot, spread))
+                        _sellable = _sellable_lots(filled, sell_points, price)
                         if trailing_sell_active and price <= trailing_high * (1 - trailing_pct / 100):
                                 _sell_cell = i if (not is_buy_zone) else (mid_idx + 1)
                                 _sellable |= set(_grid_sell_indices(filled, _sell_cell, levels))
@@ -3155,6 +3236,7 @@ def run_grid(sid=None):
                 # Save per-pair state back
                 gs.update({
                     "grids": grids, "mid_idx": mid_idx, "filled": filled,
+                    "sell_points": sell_points,
                     "trailing_high": trailing_high, "trailing_sell_active": trailing_sell_active,
                     "trailing_low": trailing_low, "trailing_buy_active": trailing_buy_active,
                     "dip_occurred": dip_occurred,
