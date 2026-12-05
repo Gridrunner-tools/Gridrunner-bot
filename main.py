@@ -2789,8 +2789,55 @@ def _persist_state():
         log("State save failed: " + str(e), "WARN")
         return False
 
+# A snapshot older than this is stale for the LADDER ONLY. The lots the bot
+# holds are real coins and come back at any age; only the rungs around them are
+# rebuilt fresh at the current price.
+STATE_MAX_AGE = 3600
+
+
+def _saved_lots(saved):
+    """Every held lot in a saved snapshot, with its own entry price and amount.
+
+    `positions` is authoritative; the per-pair `filled` book is the fallback for
+    a snapshot that lost its position list.
+    """
+    lots = []
+    for p in (saved.get("positions") or []):
+        if not isinstance(p, dict):
+            continue
+        if (p.get("strategy") or "Grid") != "Grid":
+            continue
+        try:
+            price = float(p.get("price") or 0)
+            amt = float(p.get("amount") or 0)
+        except Exception:
+            continue
+        if price <= 0 or amt <= 0:
+            continue
+        lots.append({"price": price, "amount": amt, "strategy": "Grid"})
+    if lots:
+        return lots
+    for gs in (saved.get("grid_pairs") or {}).values():
+        for lot in ((gs or {}).get("filled") or {}).values():
+            try:
+                price = float((lot or {}).get("price") or 0)
+                amt = float((lot or {}).get("amount") or 0)
+            except Exception:
+                continue
+            if price <= 0 or amt <= 0:
+                continue
+            lots.append({"price": price, "amount": amt, "strategy": "Grid"})
+    return lots
+
+
 def _bootstrap_state():
-    """Load the last saved state before the grid builds anything."""
+    """Load the last saved state before the grid builds anything.
+
+    Held lots are restored whatever the age of the snapshot - a stop longer than
+    an hour must never orphan real coins. Only the ladder is age-sensitive: a
+    stale ladder is rebuilt fresh around the current price, with every held lot
+    adopted at its own entry price and its own sell point.
+    """
     if not _PERSIST_ENABLED:
         return
     if _restore_cache.get("bootstrapped"):
@@ -2809,8 +2856,29 @@ def _bootstrap_state():
         age = state_store.age_seconds()
     except Exception:
         pass
-    if age is not None and age > 3600:
-        log("Saved state is %.0f min old - not restoring it automatically" % (age / 60), "WARN")
+    if age is not None and age > STATE_MAX_AGE:
+        lots = _saved_lots(saved)
+        if lots:
+            restored = []
+            for n, lot in enumerate(lots):
+                restored.append({"price": lot["price"], "amount": lot["amount"],
+                                 "grid": LOT_KEY_OFFSET - n, "strategy": "Grid"})
+            state["positions"] = restored
+            # Hand the lots to the normal restore path, so the ladder built on
+            # the next tick adopts them (seeded: no fresh base buy on top).
+            _restore_cache["loaded"] = True
+            _restore_cache["snap"] = {"positions": restored}
+        for k in ("trades", "pnl", "daily_pnl", "compound_profit", "partial_positions"):
+            if k in saved:
+                state[k] = saved[k]
+        cost = sum(l["price"] * l["amount"] for l in lots)
+        if lots:
+            log("*** STALE STATE: %.1f h old *** KEEPING %d held lot(s), cost $%.2f, "
+                "each at its own entry price; the ladder is rebuilt fresh at the "
+                "current price" % ((age or 0) / 3600.0, len(lots), cost), "WARN")
+        else:
+            log("Saved state is %.1f h old and holds no lots - building a fresh "
+                "ladder" % ((age or 0) / 3600.0), "INFO")
         return
     if saved.get("grid_pairs"):
         state["grid_pairs"] = saved["grid_pairs"]
@@ -2821,8 +2889,12 @@ def _bootstrap_state():
     for k in ("pnl", "daily_pnl", "compound_profit", "partial_positions"):
         if k in saved:
             state[k] = saved[k]
-    log("Restored saved state: %d lot(s) across %d pair(s)"
-        % (len(state.get("positions") or []), len(state.get("grid_pairs") or {})), "INFO")
+    held = state.get("positions") or []
+    log("RESTORED saved state: %d held lot(s), cost $%.2f, across %d pair(s) "
+        "from a %.0f min old snapshot"
+        % (len(held), sum(float(p.get("price") or 0) * float(p.get("amount") or 0)
+                          for p in held),
+           len(state.get("grid_pairs") or {}), (age or 0) / 60.0), "INFO")
 
 def _start_state_persistence(interval=20):
     if not _PERSIST_ENABLED:
