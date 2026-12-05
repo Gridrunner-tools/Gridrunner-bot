@@ -88,9 +88,7 @@ def test_a_lot_inside_the_band_gets_a_sell_point_above_its_entry():
         gs = _fresh_gs()
         main._apply_restore("BTC/USDC", gs)
         for lot in gs["filled"].values():
-            line = main._sell_point_for_entry(gs["sell_points"], lot["price"])
-            if line is not None:
-                assert line > lot["price"], (line, lot["price"])
+            assert lot["sell_price"] > lot["price"], (lot["sell_price"], lot["price"])
     finally:
         os.unlink(path)
 

@@ -110,8 +110,9 @@ def test_new_grids_add_their_own_sell_points_ordered_by_price():
     pts = gs["sell_points"]
     assert pts == sorted(pts), "sell points are a sorted set of prices"
     assert len(pts) == 10, pts
-    # a lot bought at the new price sells at the new grid's first line
-    assert main._sell_point_for_entry(pts, 79.2) == min(p for p in pts if p > 79.2)
+    # a lot bought on the new grid gets ITS OWN line, 5x that grid's spacing
+    s_new = main._grid_buy_spacing_for_rung(gs, 0)
+    assert main._grid_sell_price_for_fill(gs, 0, 79.2) == round(79.2 + 5 * s_new, 2)
 
 
 # ── up-shift: a clean grid at the new price ─────────────────────────────────
@@ -148,25 +149,29 @@ def test_up_shift_on_a_flat_book_leaves_only_the_new_lines():
 
 # ── the sell rule ───────────────────────────────────────────────────────────
 
-def test_a_lot_sells_at_the_lowest_sell_point_above_its_own_entry():
+def test_a_lot_sells_at_its_own_sell_price_only():
     gs = _gs(100.0, 0.05, 5, {0: {"price": 96.0, "amount": 1.0},
                               1: {"price": 99.0, "amount": 1.0}})
-    pts = gs["sell_points"]
-    assert main._sell_point_for_entry(pts, 96.0) == pts[0]
-    assert main._sellable_lots(gs["filled"], pts, pts[0] - 0.01) == set()
-    assert main._sellable_lots(gs["filled"], pts, pts[0]) == {0, 1}
+    for idx, lot in gs["filled"].items():
+        lot["sell_price"] = main._grid_sell_price_for_fill(gs, idx, lot["price"])
+    l0 = gs["filled"][0]["sell_price"]
+    l1 = gs["filled"][1]["sell_price"]
+    assert l0 != l1, "two lots with different entries must not share a line"
+    assert main._sellable_lots(gs["filled"], l0 - 0.01) == set()
+    assert main._sellable_lots(gs["filled"], l0) == {0}
+    assert main._sellable_lots(gs["filled"], l1) == {0, 1}
 
 
 def test_no_lot_sells_below_its_own_entry():
-    pts = [105.0, 115.0, 125.0]
-    assert main._sellable_lots({0: {"price": 110.0, "amount": 1.0}}, pts, 105.0) == set()
-    assert main._sellable_lots({0: {"price": 110.0, "amount": 1.0}}, pts, 114.0) == set()
-    assert main._sellable_lots({0: {"price": 110.0, "amount": 1.0}}, pts, 115.0) == {0}
+    lot = {0: {"price": 110.0, "amount": 1.0, "sell_price": 115.0}}
+    assert main._sellable_lots(lot, 105.0) == set()
+    assert main._sellable_lots(lot, 114.0) == set()
+    assert main._sellable_lots(lot, 115.0) == {0}
     for entry in (10.0, 43_238.0, 79_779.40):
         for spread in (0.01, 0.05, 0.10):
-            pts = main._grid_sell_rungs(entry, spread, 9)
-            line = main._sell_point_for_entry(pts, entry)
-            assert line is not None and line > entry
+            gs = _gs(entry, spread, 9)
+            line = main._grid_sell_price_for_fill(gs, 0, entry)
+            assert line > entry, (entry, spread, line)
 
 
 def test_sell_points_never_equal_the_number_of_held_lots():
@@ -175,11 +180,12 @@ def test_sell_points_never_equal_the_number_of_held_lots():
     assert len(gs["sell_points"]) == 5 != len(gs["filled"])
 
 
-def test_grid_loop_selects_lots_by_the_ladder_sell_points():
+def test_grid_loop_selects_lots_by_their_own_sell_line():
     src = open(os.path.join(HERE, "main.py")).read()
     assert "SELL_SPACING_MULT = 5.0" in src
     assert "SELL_RUNG_COUNT = 5" in src
-    assert "_sellable_lots(filled, sell_points, price)" in src
+    assert "_sellable_lots(filled, price)" in src
+    assert "_sell_point_for_entry" not in src, "the shared sell-point pool is gone"
     assert "if price <= buy_price:" in src
 
 

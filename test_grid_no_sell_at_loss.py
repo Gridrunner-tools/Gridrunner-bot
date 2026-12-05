@@ -199,8 +199,9 @@ def test_grid_holds_through_deep_drop_never_sells_at_loss():
 
 def test_grid_still_sells_above_entry_when_trailing_fires():
     """Control: the take-profit exit still works - but only above entry."""
-    # 100 entry, rise into the sell zone (>=105 on this grid), pull back >0.5%.
-    orders, logs = _drive_run_grid([100.0, 102.0, 106.0, 108.0, 107.0], cycles=5)
+    # 100 entry: its own sell line is 110.10 (100 + 5 x the 2.02 buy spacing).
+    # Price clears that line and pulls back >0.5%.
+    orders, logs = _drive_run_grid([100.0, 102.0, 106.0, 112.0, 111.0], cycles=5)
     errors = [m for m, lvl in logs if "Grid cycle error" in m]
     assert not errors, "run_grid raised: %r" % errors
     sells = [o for o in orders if o[0] == "sell"]

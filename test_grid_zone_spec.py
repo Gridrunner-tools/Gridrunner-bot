@@ -277,7 +277,9 @@ def test_profitable_pullback_into_buy_zone_still_exits():
     # It satisfies trailing pullback (103.5 <= 105 * 0.995 = 104.475).
     # With our fix, this pullback into the buy zone (cell 3) targets cell 4 (mid_idx+1)
     # and successfully sells the level 4 position.
-    gs["filled"] = {4: {"price": 102.0, "amount": 0.1}}
+    # The lot carries its OWN fixed sell line ($103); a pullback above it is a
+    # legal exit, a pullback below it is not.
+    gs["filled"] = {4: {"price": 102.0, "amount": 0.1, "sell_price": 103.0}}
     gs["trailing_sell_active"] = True
     gs["trailing_high"] = 105.0
     gs["previous_price"] = 105.0
