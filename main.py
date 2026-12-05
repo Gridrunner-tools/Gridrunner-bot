@@ -2558,6 +2558,26 @@ def _grid_rekey_positions(positions, index_map):
             p["grid"] = index_map[old]
 
 MAX_GRID_LEVELS = 200
+SELL_SPACING_MULT = 5.0
+
+def _lot_sell_price(lot, spread):
+    """A lot's PERMANENT sell point: 5x the buy spacing above its own entry.
+
+    Owner rule (2026-12-05): the sell zone sits at 5x the space of the buy zone,
+    and neither the original sell points nor any created by a later shift ever
+    move. Because this is a pure function of the lot's own entry price - and a
+    held lot's entry price is never rewritten - the sell point cannot move, no
+    matter how many grids a crash makes the bot create.
+    """
+    try:
+        entry = float(lot.get("price") or 0)
+        s = float(spread or 0)
+    except Exception:
+        return 0.0
+    if entry <= 0 or s <= 0:
+        return 0.0
+    return entry * (1.0 + SELL_SPACING_MULT * s)
+
 
 def _grid_extend_down(gs, price):
     """Extend the ladder downwards until `price` sits inside it.
@@ -2819,9 +2839,17 @@ def run_grid(sid=None):
                         # Sell when price drops trailing_pct% below the peak.
                         # Evaluated in BOTH zones so a pullback into the buy zone (at/below mid_idx)
                         # still exits (previously reset to 0 without selling - the no-sell bug).
+                        # Owner rule: a lot sells when price reaches ITS OWN permanent
+                        # sell point - 5x the buy spacing above its own entry, fixed
+                        # for good. Trailing can add a further exit above that line,
+                        # never below it and never at a loss.
+                        _sellable = set(_idx for _idx, _lot in filled.items()
+                                        if price >= _lot_sell_price(_lot, spread))
                         if trailing_sell_active and price <= trailing_high * (1 - trailing_pct / 100):
                                 _sell_cell = i if (not is_buy_zone) else (mid_idx + 1)
-                                for buy_idx in sorted(_grid_sell_indices(filled, _sell_cell, levels)):
+                                _sellable |= set(_grid_sell_indices(filled, _sell_cell, levels))
+                        if _sellable:
+                                for buy_idx in sorted(_sellable):
                                     amt = filled[buy_idx]["amount"]
                                     buy_price = filled[buy_idx]["price"]
                                     if price <= buy_price:

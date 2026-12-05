@@ -78,8 +78,9 @@ def test_weighted_average_path_is_gone():
 
 def test_sell_pass_requires_the_lots_own_level_and_a_profit():
     src = open(os.path.join(HERE, "main.py")).read()
-    assert "if price < _sell_level or price <= _buy_price:" in src
-    assert "SELL LOT" in src
+    # the permanent sell point gates the sell, and the entry guard stays ahead of it
+    assert "_lot_sell_price(_lot, spread)" in src
+    assert "if price <= buy_price:" in src
 
 
 def test_positions_rekey_with_the_ladder():
@@ -89,6 +90,45 @@ def test_positions_rekey_with_the_ladder():
     assert positions[0]["grid"] == 4
     assert positions[1]["grid"] == 0, "non-grid positions must not be touched"
 
+
+
+
+# ── Owner rule 2026-12-05: sell zones sit 5x the buy spacing, forever ──────
+
+def test_sell_point_is_five_times_the_buy_spacing_above_entry():
+    lot = {"price": 100.0, "amount": 1.0}
+    assert abs(main._lot_sell_price(lot, 0.05) - 125.0) < 1e-9
+
+
+def test_sell_points_survive_every_shift_and_new_grid():
+    """A crash makes the bot build grid after grid. No sell point may move."""
+    gs = {"grids": main._make_grids(100.0, 0.05, 5), "mid_idx": 3,
+          "filled": {1: {"price": 96.0, "amount": 1.0}}}
+    base_sell = main._lot_sell_price(gs["filled"][1], 0.05)
+    assert abs(base_sell - 96.0 * 1.25) < 1e-9
+
+    main._grid_extend_down(gs, 80.0)          # first crash, new grid
+    assert abs(main._lot_sell_price({"price": 96.0}, 0.05) - base_sell) < 1e-9
+
+    main._grid_extend_down(gs, 55.0)          # second crash, another grid
+    assert abs(main._lot_sell_price({"price": 96.0}, 0.05) - base_sell) < 1e-9
+    assert abs(main._lot_sell_price({"price": 80.0}, 0.05) - 100.0) < 1e-9
+    assert abs(main._lot_sell_price({"price": 55.0}, 0.05) - 68.75) < 1e-9
+    # the held lot is still there and still priced at its original entry
+    assert all(lot["price"] == 96.0 for lot in gs["filled"].values())
+
+
+def test_sell_point_never_below_entry():
+    for entry in (10.0, 43_238.0, 79_779.40):
+        for spread in (0.01, 0.05, 0.10):
+            lot = {"price": entry, "amount": 1.0}
+            assert main._lot_sell_price(lot, spread) > entry
+
+
+def test_grid_loop_selects_lots_by_their_own_sell_point():
+    src = open(os.path.join(HERE, "main.py")).read()
+    assert "SELL_SPACING_MULT = 5.0" in src
+    assert "if price >= _lot_sell_price(_lot, spread)" in src
 
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
