@@ -2630,6 +2630,139 @@ def _grid_shift_positions(positions, delta):
         if p.get("strategy") == "Grid" and isinstance(p.get("grid"), int):
             p["grid"] += delta
 
+# ── Restore + persistence (owner: a restart must never forget a held lot) ─────
+# A lot's sell point is derived from its own entry price, so restoring a lot
+# needs exactly two things: its entry and its amount. Nothing about the ladder.
+LOT_KEY_OFFSET = -1000000
+# Off by default so importing main.py (tests, tooling) never reads or writes a
+# real state file. The server entry point switches it on before anything runs.
+_PERSIST_ENABLED = False
+_restore_cache = {"loaded": False, "snap": None, "applied": set()}
+
+def _restore_path():
+    return os.environ.get("RESTORE_FILE") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "live_restore.json")
+
+def _restore_snapshot():
+    """The lots this bot must keep across a restart, from RESTORE_FILE."""
+    if _restore_cache["loaded"]:
+        return _restore_cache["snap"]
+    _restore_cache["loaded"] = True
+    try:
+        p = _restore_path()
+        if os.path.exists(p):
+            with open(p) as f:
+                _restore_cache["snap"] = json.load(f)
+            log("Restore snapshot found: " + p, "INFO")
+    except Exception as e:
+        log("Restore snapshot unreadable: " + str(e), "WARN")
+    return _restore_cache["snap"]
+
+def _apply_restore(pair, gs):
+    """Put every restored lot back as its OWN entry in `filled`, at its own
+    entry price. One entry per lot - never fused onto a shared sell line.
+    Returns how many lots were restored (0 = nothing to restore)."""
+    if pair in _restore_cache["applied"]:
+        return 0
+    snap = _restore_snapshot()
+    if not snap:
+        return 0
+    lots = [p for p in (snap.get("positions") or [])
+            if (p.get("strategy") or "Grid") == "Grid"]
+    if not lots:
+        return 0
+    filled, restored = {}, []
+    for n, p in enumerate(lots):
+        try:
+            price = float(p.get("price") or 0); amt = float(p.get("amount") or 0)
+        except Exception:
+            continue
+        if price <= 0 or amt <= 0:
+            continue
+        key = LOT_KEY_OFFSET - n
+        filled[key] = {"price": price, "amount": amt}
+        restored.append({"price": price, "amount": amt, "grid": key, "strategy": "Grid"})
+    if not filled:
+        return 0
+    gs["filled"] = filled
+    gs["seeded"] = True          # never place a fresh base buy over restored lots
+    state["positions"] = restored
+    _restore_cache["applied"].add(pair)
+    cost = sum(l["price"] * l["amount"] for l in restored)
+    log("[%s] RESTORED %d open lot(s), cost $%.2f - each keeps its own entry "
+        "and its own permanent sell point" % (pair, len(restored), cost), "INFO")
+    return len(restored)
+
+def _persist_state():
+    """Write the live state where a restart can find it again."""
+    try:
+        import state_store
+    except Exception:
+        return False
+    try:
+        return state_store.save({
+            "saved_at": time.time(),
+            "grid_pairs": state.get("grid_pairs", {}),
+            "positions": state.get("positions", []),
+            "trades": (state.get("trades") or [])[-300:],
+            "config": state.get("config", {}),
+            "pnl": state.get("pnl", 0.0),
+            "daily_pnl": state.get("daily_pnl", 0.0),
+            "compound_profit": state.get("compound_profit", 0.0),
+            "partial_positions": state.get("partial_positions", {}),
+        })
+    except Exception as e:
+        log("State save failed: " + str(e), "WARN")
+        return False
+
+def _bootstrap_state():
+    """Load the last saved state before the grid builds anything."""
+    if not _PERSIST_ENABLED:
+        return
+    if _restore_cache.get("bootstrapped"):
+        return
+    _restore_cache["bootstrapped"] = True
+    try:
+        import state_store
+        saved = state_store.load()
+    except Exception:
+        saved = None
+    if not saved:
+        return
+    age = None
+    try:
+        import state_store
+        age = state_store.age_seconds()
+    except Exception:
+        pass
+    if age is not None and age > 3600:
+        log("Saved state is %.0f min old - not restoring it automatically" % (age / 60), "WARN")
+        return
+    if saved.get("grid_pairs"):
+        state["grid_pairs"] = saved["grid_pairs"]
+    if saved.get("positions"):
+        state["positions"] = saved["positions"]
+    if saved.get("trades"):
+        state["trades"] = saved["trades"]
+    for k in ("pnl", "daily_pnl", "compound_profit", "partial_positions"):
+        if k in saved:
+            state[k] = saved[k]
+    log("Restored saved state: %d lot(s) across %d pair(s)"
+        % (len(state.get("positions") or []), len(state.get("grid_pairs") or {})), "INFO")
+
+def _start_state_persistence(interval=20):
+    if not _PERSIST_ENABLED:
+        return
+    if _restore_cache.get("persisting"):
+        return
+    _restore_cache["persisting"] = True
+    def _loop():
+        while True:
+            _persist_state()
+            time.sleep(interval)
+    threading.Thread(target=_loop, daemon=True).start()
+    log("State persistence on (every %ds)" % interval, "INFO")
+
 def _execute_base_buy_if_needed(pair, gs, price, paper=None):
     """Execute base buy on start / re-center if not already seeded."""
     if paper is None:
@@ -2677,6 +2810,8 @@ def run_grid(sid=None):
     if sid is None:
         sid = f"grid_{state.get('pair', 'SOL/USDC')}"
     paper = bool(state.get("strategies", {}).get(sid, {}).get("config", {}).get("paper_trading", state.get("paper_trading", True)))
+    _bootstrap_state()
+    _start_state_persistence()
     pair = state.get("pair","SOL/USDC")
     if pair not in state["active_pairs"]:
         state["active_pairs"].append(pair)
@@ -2686,6 +2821,8 @@ def run_grid(sid=None):
             gs = _init_grid_pair(p)
             if gs:
                 state["grid_pairs"][p] = gs
+                if _PERSIST_ENABLED:
+                    _apply_restore(p, gs)
                 seed_history(p)
                 log("Grid initialized for "+p+": "+str(gs["grids"]), "INFO")
 
@@ -2703,6 +2840,8 @@ def run_grid(sid=None):
                     gs = _init_grid_pair(p)
                     if gs:
                         state["grid_pairs"][p] = gs
+                        if _PERSIST_ENABLED:
+                            _apply_restore(p, gs)
                         log("Grid initialized for "+p+": "+str(gs["grids"]), "INFO")
             for pair in list(state["active_pairs"]):
                 gs = state["grid_pairs"].get(pair)
@@ -6269,6 +6408,8 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self,format,*args): pass
 
 if __name__=="__main__":
+    # Real server process: state persistence and the restore file are live from here.
+    _PERSIST_ENABLED = True
     port=int(os.environ.get("PORT",10000))
     if not os.environ.get("API_SECRET", ""):
         raise RuntimeError("API_SECRET must be set")
