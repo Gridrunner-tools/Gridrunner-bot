@@ -2544,58 +2544,6 @@ def _grid_find_cell(grids, price):
             return i
     return len(grids) - 2  # defensive; mathematically unreachable
 
-def _grid_remap_filled(grids, filled):
-    """Remap a `filled` dict (grid-index -> {price, amount}) onto `grids` by
-    PRICE so filled positions keep their real buy price instead of a stale
-    index. Returns (new_filled, index_map) where index_map is old-index ->
-    new-cell for every position remapped. On collisions (two real buy prices
-    landing in one new cell) amounts merge with a price-weighted average
-    basis. Out-of-range prices clamp to the nearest edge cell so a position
-    is never displayed at a level whose price differs from its real buy."""
-    if not filled:
-        return {}, {}
-    new_filled = {}
-    index_map = {}
-    for old_idx, pos in filled.items():
-        if isinstance(pos, dict):
-            pos_price = float(pos.get("price") or 0)
-            pos_amt = float(pos.get("amount") or 0)
-        else:
-            pos_price = float(pos or 0); pos_amt = 0.0
-        if pos_price <= 0 or pos_amt <= 0:
-            continue
-        cell = _grid_find_cell(grids, pos_price)
-        if cell is None:
-            continue
-        index_map[old_idx] = cell
-        cur = new_filled.get(cell)
-        if cur is None:
-            new_filled[cell] = {"price": pos_price, "amount": pos_amt}
-        else:
-            cost = cur["price"] * cur["amount"] + pos_price * pos_amt
-            cur["amount"] = round(cur["amount"] + pos_amt, 9)
-            cur["price"] = round(cost / cur["amount"], 9) if cur["amount"] else cur["price"]
-    return new_filled, index_map
-
-def _grid_merge_filled(base_filled, extra):
-    """Merge `extra` (cell -> {price, amount}) into base_filled in place;
-    collisions merge amounts with a price-weighted average basis."""
-    for cell, pos in (extra or {}).items():
-        if not isinstance(pos, dict):
-            continue
-        px = float(pos.get("price") or 0)
-        amt = float(pos.get("amount") or 0)
-        if px <= 0 or amt <= 0:
-            continue
-        cur = base_filled.get(cell)
-        if cur is None:
-            base_filled[cell] = {"price": px, "amount": amt}
-        else:
-            cost = float(cur["price"]) * float(cur["amount"]) + px * amt
-            cur["amount"] = round(float(cur["amount"]) + amt, 9)
-            cur["price"] = round(cost / cur["amount"], 9) if cur["amount"] else cur["price"]
-    return base_filled
-
 def _grid_rekey_positions(positions, index_map):
     """Re-key Grid position bookkeeping (state['positions'][*]['grid']) from
     old grid indices to the remapped cells so sell / stop-loss removal by
@@ -2608,6 +2556,59 @@ def _grid_rekey_positions(positions, index_map):
         old = p.get("grid")
         if old in index_map:
             p["grid"] = index_map[old]
+
+MAX_GRID_LEVELS = 200
+
+def _grid_extend_down(gs, price):
+    """Extend the ladder downwards until `price` sits inside it.
+
+    OWNER RULE: shifting never re-prices a held lot. Every existing level keeps
+    its exact price, so every held lot keeps its exact sell point. Only the
+    index labels move (by the number of levels added), which is bookkeeping.
+    Returns the index delta applied (0 = nothing to do).
+    """
+    grids = gs.get("grids") or []
+    if len(grids) < 2:
+        return 0
+    step = grids[1] - grids[0]
+    if step <= 0:
+        return 0
+    new = list(grids); delta = 0
+    while price < new[0] and len(new) < MAX_GRID_LEVELS:
+        new.insert(0, round(new[0] - step, 4)); delta += 1
+    if not delta:
+        return 0
+    gs["grids"] = new
+    gs["mid_idx"] = int(gs.get("mid_idx", len(grids) // 2)) + delta
+    gs["filled"] = {int(k) + delta: v for k, v in (gs.get("filled") or {}).items()}
+    return delta
+
+def _grid_extend_up(gs, price):
+    """Extend the sell zone upwards until `price` sits inside the ladder.
+
+    Existing levels are untouched, so held lots keep their sell points.
+    """
+    grids = gs.get("grids") or []
+    if len(grids) < 2:
+        return 0
+    step = grids[-1] - grids[-2]
+    if step <= 0:
+        return 0
+    new = list(grids); added = 0
+    while price > new[-1] and len(new) < MAX_GRID_LEVELS:
+        new.append(round(new[-1] + step, 4)); added += 1
+    if not added:
+        return 0
+    gs["grids"] = new
+    return added
+
+def _grid_shift_positions(positions, delta):
+    """Re-key Grid position bookkeeping after the ladder grew downwards."""
+    if not delta:
+        return
+    for p in positions or []:
+        if p.get("strategy") == "Grid" and isinstance(p.get("grid"), int):
+            p["grid"] += delta
 
 def _execute_base_buy_if_needed(pair, gs, price, paper=None):
     """Execute base buy on start / re-center if not already seeded."""
@@ -2711,57 +2712,43 @@ def run_grid(sid=None):
                     if price <= 0: break
 
                 # ── Grid re-centering ──
-                if (price < grids[0] * 0.98 or price > grids[-1] * 1.02) or not filled:
-                    has_positions = bool(filled)
+                # OWNER RULE (2026-12-05): a held lot's entry price and its sell
+                # point NEVER move. The ladder shifts underneath; the positions
+                # do not. No weighted averages, no remapping by price, no
+                # re-anchoring the ladder onto the current price while we hold.
+                if price < grids[0] * 0.98 or price > grids[-1] * 1.02 or not filled:
                     if not filled:
-                        log("["+pair+"] Grid re-centering: no positions at $"+str(price))
-                    else:
-                        log("["+pair+"] Grid re-centering: price $"+str(price)+" outside ["+str(round(grids[0],2))+","+str(round(grids[-1],2))+"]")
-                    # Phantom-fill fix: EVERY re-center rebuilds the whole grid
-                    # at the current price and remaps `filled` by REAL buy
-                    # price. A partially-lowered buy zone with a kept stale
-                    # sell zone would create a disjoint grid (a price gap that
-                    # strands positions in no-man's-land), so both branches use
-                    # the same monotonic rebuild.
-                    if has_positions and price < grids[0]:
+                        # Nothing held: a fresh ladder around price is safe.
                         grids = _make_grids(price, spread, levels)
                         mid_idx = len(grids) // 2
-                        gs["grids"] = grids
-                        gs["mid_idx"] = mid_idx
-                        trailing_buy_active = False; trailing_low = 0.0; dip_occurred = False
-                        state["partial_positions"] = {}
-                        filled, index_map = _grid_remap_filled(grids, filled)
-                        gs["filled"] = filled
-                        _grid_rekey_positions(state.get("positions", []), index_map)
-                        log("["+pair+"] Grid re-centered (downward jump, positions held): "+str(grids)+" buy_zone=<="+str(grids[mid_idx+1]))
-                    else:
-                        grids = _make_grids(price, spread, levels)
-                        mid_idx = len(grids) // 2
-                        gs["grids"] = grids
-                        gs["mid_idx"] = mid_idx
+                        gs["grids"] = grids; gs["mid_idx"] = mid_idx
                         trailing_sell_active = False; trailing_high = 0.0
                         trailing_buy_active = False; trailing_low = 0.0; dip_occurred = False
                         state["partial_positions"] = {}
-                        gs["seeded"] = False  # Reset base buy seed guard on recenter/start
-                        log("["+pair+"] Grid re-centered: "+str(grids)+" buy_zone=<="+str(grids[mid_idx+1]))
-                        # Remap existing filled positions by REAL price onto the
-                        # new grid BEFORE the base-buy seed, so the seed's new
-                        # entry merges on top cleanly.
-                        remapped, index_map = _grid_remap_filled(grids, filled)
-                        _grid_rekey_positions(state.get("positions", []), index_map)
-                        gs["filled"] = {}
+                        gs["seeded"] = False
+                        log("["+pair+"] Grid re-centered (flat): "+str(grids))
                         _execute_base_buy_if_needed(pair, gs, price)
-                        filled = _grid_merge_filled(remapped, gs["filled"])
-                        gs["filled"] = filled
-                        # Refresh local loop variables
-                        grids = gs["grids"]
-                        mid_idx = gs["mid_idx"]
+                        filled = gs["filled"]
+                    elif price < grids[0]:
+                        delta = _grid_extend_down(gs, price)
+                        if delta:
+                            grids = gs["grids"]; mid_idx = gs["mid_idx"]; filled = gs["filled"]
+                            _grid_shift_positions(state.get("positions", []), delta)
+                            log("["+pair+"] Ladder extended DOWN "+str(delta)+" level(s) at $"
+                                +str(round(price,2))+": new buys below, every held lot keeps its entry and sell point")
+                    elif price > grids[-1]:
+                        added = _grid_extend_up(gs, price)
+                        if added:
+                            grids = gs["grids"]; filled = gs["filled"]
+                            log("["+pair+"] Sell zone extended UP "+str(added)+" level(s) at $"
+                                +str(round(price,2))+": every held lot keeps its entry and sell point")
                 # Compute crossings against the final grid, after any recentering.
                 # Downward movement defers buys until a later upward tick.
                 moving_up = previous_price is None or price >= previous_price
                 crossed_buy_indices = _grid_crossed_buy_indices(
                     grids, mid_idx, filled, previous_price, price)
                 gs["previous_price"] = price
+
                 bal = get_balance()
                 effective_bal = bal + ((state.get("compound_profit", 0) or 0) if cfg.get("auto_compound", True) else 0)
                 min_order = max(5.0, float(cfg.get("min_order_usdc", 5)))  # $5 minimum per grid level
