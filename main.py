@@ -474,6 +474,7 @@ def _state_payload():
                 val = global_paper
             effective_papers.append(bool(val))
         data["active_paper"] = all(effective_papers)
+    data["persistence"] = _persistence_payload()
     return data
 
 def send_telegram(msg):
@@ -2713,6 +2714,75 @@ LOT_KEY_OFFSET = -1000000
 _PERSIST_ENABLED = False
 _restore_cache = {"loaded": False, "snap": None, "applied": set()}
 
+# What the persistence layer actually did. The owner mounted a Render disk at
+# /var/data and had no way to see from outside the process whether state was
+# landing on it; this is that window, exposed as /state["persistence"].
+_persist_status = {
+    "enabled": False,
+    "backend": None,
+    "path": None,
+    "last_save_at": None,
+    "last_save_iso": None,
+    "last_save_ok": None,
+    "lots_saved": 0,
+    "saves_ok": 0,
+    "saves_failed": 0,
+    "error": None,
+    "restore": None,
+}
+
+def _iso_time(ts):
+    """UTC timestamp for humans reading the /state JSON."""
+    try:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+    except Exception:
+        return None
+
+def _record_save(ok, backend, path, lots, error):
+    """Remember the outcome of one save attempt for the /state object."""
+    now = time.time()
+    _persist_status["backend"] = backend
+    _persist_status["path"] = path
+    _persist_status["lots_saved"] = lots
+    _persist_status["last_save_ok"] = bool(ok)
+    _persist_status["error"] = error
+    if ok:
+        _persist_status["saves_ok"] += 1
+        _persist_status["last_save_at"] = now
+        _persist_status["last_save_iso"] = _iso_time(now)
+    else:
+        _persist_status["saves_failed"] += 1
+
+def _record_restore(**kw):
+    """Remember what the boot-time restore brought back, and from how old a
+    snapshot. Exposed as /state["persistence"]["restore"]."""
+    now = time.time()
+    rec = {"at": now, "at_iso": _iso_time(now), "source": None, "mode": "none",
+           "found": False, "snapshot_age_seconds": None,
+           "snapshot_age_hours": None, "lots_restored": 0, "cost_usd": 0.0,
+           "pairs": [], "error": None}
+    rec.update(kw)
+    if rec.get("snapshot_age_seconds") is not None:
+        rec["snapshot_age_hours"] = round(rec["snapshot_age_seconds"] / 3600.0, 3)
+    _persist_status["restore"] = rec
+    return rec
+
+def _persistence_payload():
+    """The /state "persistence" object: is state being saved, where, and when."""
+    data = dict(_persist_status)
+    data["enabled"] = bool(_PERSIST_ENABLED)
+    try:
+        import state_store
+        data["store"] = state_store.describe()
+    except Exception as e:
+        data["store"] = {"error": str(e)}
+    data["now"] = time.time()
+    if data.get("last_save_at"):
+        data["seconds_since_save"] = round(time.time() - data["last_save_at"], 1)
+    else:
+        data["seconds_since_save"] = None
+    return data
+
 def _restore_path():
     return os.environ.get("RESTORE_FILE") or os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "live_restore.json")
@@ -2763,18 +2833,34 @@ def _apply_restore(pair, gs):
     state["positions"] = restored
     _restore_cache["applied"].add(pair)
     cost = sum(l["price"] * l["amount"] for l in restored)
+    snap_age = None
+    try:
+        snap_age = time.time() - os.path.getmtime(_restore_path())
+    except Exception:
+        snap_age = None
+    _record_restore(source="restore_file", found=True, mode="restore_file",
+                    snapshot_age_seconds=snap_age, lots_restored=len(restored),
+                    cost_usd=cost, pairs=[pair])
     log("[%s] RESTORED %d open lot(s), cost $%.2f - each keeps its own entry "
         "and its own permanent sell point" % (pair, len(restored), cost), "INFO")
     return len(restored)
 
 def _persist_state():
-    """Write the live state where a restart can find it again."""
+    """Write the live state where a restart can find it again, and record what
+    actually happened (backend, path, time, lots, error) for the dashboard."""
+    _persist_status["enabled"] = bool(_PERSIST_ENABLED)
+    lots = [p for p in (state.get("positions") or [])
+            if isinstance(p, dict) and (p.get("strategy") or "Grid") == "Grid"]
     try:
         import state_store
-    except Exception:
+    except Exception as e:
+        _record_save(False, None, None, len(lots),
+                     "state_store unavailable: %s" % e)
+        log("State save failed: state_store unavailable: " + str(e), "WARN")
         return False
+    err = None
     try:
-        return state_store.save({
+        ok = state_store.save({
             "saved_at": time.time(),
             "grid_pairs": state.get("grid_pairs", {}),
             "positions": state.get("positions", []),
@@ -2786,8 +2872,24 @@ def _persist_state():
             "partial_positions": state.get("partial_positions", {}),
         })
     except Exception as e:
-        log("State save failed: " + str(e), "WARN")
-        return False
+        ok = False
+        err = str(e)
+    backend = path = None
+    last = {}
+    try:
+        info = state_store.describe()
+        backend = info.get("backend")
+        path = info.get("path")
+        last = info.get("last_save") or {}
+    except Exception:
+        pass
+    if last.get("backend"):
+        backend = last["backend"]
+        path = last.get("path") or path
+    _record_save(bool(ok), backend, path, len(lots), err or last.get("error"))
+    if not ok:
+        log("State save failed: " + str(err or (last.get("error") or "unknown")), "WARN")
+    return bool(ok)
 
 # A snapshot older than this is stale for the LADDER ONLY. The lots the bot
 # holds are real coins and come back at any age; only the rungs around them are
@@ -2843,12 +2945,18 @@ def _bootstrap_state():
     if _restore_cache.get("bootstrapped"):
         return
     _restore_cache["bootstrapped"] = True
+    load_err = None
     try:
         import state_store
         saved = state_store.load()
-    except Exception:
+    except Exception as e:
         saved = None
+        load_err = str(e)
     if not saved:
+        _record_restore(source="state_store", found=False, mode="none",
+                        error=load_err)
+        if load_err:
+            log("Saved state unreadable: " + load_err, "WARN")
         return
     age = None
     try:
@@ -2872,6 +2980,9 @@ def _bootstrap_state():
             if k in saved:
                 state[k] = saved[k]
         cost = sum(l["price"] * l["amount"] for l in lots)
+        _record_restore(source="state_store", found=True, mode="stale_lots_only",
+                        snapshot_age_seconds=age, lots_restored=len(lots),
+                        cost_usd=cost, pairs=sorted(saved.get("grid_pairs") or {}))
         if lots:
             log("*** STALE STATE: %.1f h old *** KEEPING %d held lot(s), cost $%.2f, "
                 "each at its own entry price; the ladder is rebuilt fresh at the "
@@ -2890,10 +3001,15 @@ def _bootstrap_state():
         if k in saved:
             state[k] = saved[k]
     held = state.get("positions") or []
+    held_cost = sum(float(p.get("price") or 0) * float(p.get("amount") or 0)
+                    for p in held)
+    _record_restore(source="state_store", found=True, mode="full",
+                    snapshot_age_seconds=age, lots_restored=len(held),
+                    cost_usd=held_cost,
+                    pairs=sorted((state.get("grid_pairs") or {}).keys()))
     log("RESTORED saved state: %d held lot(s), cost $%.2f, across %d pair(s) "
         "from a %.0f min old snapshot"
-        % (len(held), sum(float(p.get("price") or 0) * float(p.get("amount") or 0)
-                          for p in held),
+        % (len(held), held_cost,
            len(state.get("grid_pairs") or {}), (age or 0) / 60.0), "INFO")
 
 def _start_state_persistence(interval=20):
