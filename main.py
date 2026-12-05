@@ -387,6 +387,8 @@ state = ThreadSafeState({
     "sol_usdc":      0.0,
     "sol_usdt":      0.0,
     "sol_native":    0.0,
+    "sol_btc":       0.0,
+    "sol_btc_usd":   0.0,
     "positions":     [],
     "trades":        [],
     "pnl":           0.0,
@@ -1377,58 +1379,73 @@ def scan_token_full(mint, symbol=""):
         "flags": all_flags, "scanned_at": int(time.time()),
     }
 
-def sol_get_balance():
-    """Get SOL + USDC + USDT balance. Tries multiple RPC endpoints for reliability."""
+def sol_rpc(method, params):
+    """One Solana JSON-RPC call, trying every endpoint until one answers."""
     rpcs = list(SOL_RPCS)
     if ALCHEMY_KEY:
         rpcs = ["https://solana-mainnet.g.alchemy.com/v2/"+ALCHEMY_KEY] + rpcs
+    payload = {"jsonrpc":"2.0","id":1,"method":method,"params":params}
+    for rpc in rpcs:
+        try:
+            r = requests.post(rpc, json=payload, timeout=8)
+            result = r.json()
+            if "result" in result:
+                return result["result"]
+        except Exception as e:
+            log("RPC error: "+str(e), "WARN")
+            continue
+    return None
 
+def sol_token_balance(mint, wallet=None):
+    """How much of one SPL token the wallet really holds, in UI units.
+
+    Reads the chain (getTokenAccountsByOwner), never the bot's own book, so a
+    caller asking "what do I actually hold?" cannot be fooled by a snapshot the
+    bot wrote earlier.
+    """
+    wallet = wallet or cfg.get("sol_wallet")
+    if not wallet:
+        return 0.0
+    raw = sol_rpc("getTokenAccountsByOwner",
+        [wallet, {"mint": mint}, {"encoding": "jsonParsed"}])
+    if raw and raw.get("value"):
+        return float(
+            raw["value"][0]
+            .get("account",{}).get("data",{}).get("parsed",{})
+            .get("info",{}).get("tokenAmount",{}).get("uiAmount", 0) or 0
+        )
+    return 0.0
+
+def sol_get_balance():
+    """Get SOL + USDC + USDT + BTC balance. Tries multiple RPC endpoints for reliability."""
     wallet = cfg["sol_wallet"]
     if not wallet:
         return 0.0
 
-    def rpc_call(method, params):
-        payload = {"jsonrpc":"2.0","id":1,"method":method,"params":params}
-        for rpc in rpcs:
-            try:
-                r = requests.post(rpc, json=payload, timeout=8)
-                result = r.json()
-                if "result" in result:
-                    return result["result"]
-            except Exception as e:
-                log("RPC error: "+str(e), "WARN")
-                continue
-        return None
-
-    def get_token_balance(mint):
-        """Helper to get balance of any SPL token by mint address."""
-        raw = rpc_call("getTokenAccountsByOwner",
-            [wallet, {"mint": mint}, {"encoding": "jsonParsed"}])
-        if raw and raw.get("value"):
-            return float(
-                raw["value"][0]
-                .get("account",{}).get("data",{}).get("parsed",{})
-                .get("info",{}).get("tokenAmount",{}).get("uiAmount", 0) or 0
-            )
-        return 0.0
-
     try:
         # Get SOL native balance
-        sol_raw = rpc_call("getBalance", [wallet])
+        sol_raw = sol_rpc("getBalance", [wallet])
         sol_amt = (sol_raw.get("value", 0) / 1e9) if isinstance(sol_raw, dict) else 0.0
         sol_price = get_price_kraken("SOL/USDT") or get_price_coingecko("SOL/USDT") or 150
 
         # Get USDC and USDT balances
-        usdc = get_token_balance(SOL_TOKENS["USDC"])
-        usdt = get_token_balance(SOL_TOKENS["USDT"])
+        usdc = sol_token_balance(SOL_TOKENS["USDC"])
+        usdt = sol_token_balance(SOL_TOKENS["USDT"])
+        # The grid holds wrapped BTC and the readout had no idea how much of it
+        # was in the wallet - the number the owner kept asking for (2026-12-05).
+        btc = sol_token_balance(SOL_TOKENS["BTC"])
+        btc_price = (get_price("BTC/USDC") or get_price_kraken("BTC/USDT") or 0.0) if btc > 0 else 0.0
+        btc_usd = round(btc * btc_price, 2) if btc_price > 0 else 0.0
 
         stable_total = round(usdc + usdt, 2)
-        total_usd = round(sol_amt * sol_price + stable_total, 2)
+        total_usd = round(sol_amt * sol_price + stable_total + btc_usd, 2)
         state["sol_balance"] = total_usd
         state["sol_usdc"]    = usdc
         state["sol_usdt"]    = usdt
+        state["sol_btc"]     = btc
+        state["sol_btc_usd"] = btc_usd
         state["sol_native"]  = round(sol_amt * sol_price, 2)
-        log("Solana balance: "+str(round(sol_amt,4))+" SOL + $"+str(usdc)+" USDC + $"+str(usdt)+" USDT = $"+str(total_usd))
+        log("Solana balance: "+str(round(sol_amt,4))+" SOL + $"+str(usdc)+" USDC + $"+str(usdt)+" USDT + "+str(btc)+" BTC ($"+str(btc_usd)+") = $"+str(total_usd))
         return total_usd
     except Exception as ex:
         log("Solana balance error: "+str(ex), "ERROR")
@@ -2833,6 +2850,46 @@ def _grid_shift_positions(positions, delta):
 # A lot's sell point is derived from its own entry price, so restoring a lot
 # needs exactly two things: its entry and its amount. Nothing about the ladder.
 LOT_KEY_OFFSET = -1000000
+
+def _restored_lot_in_band(filled, i, grids):
+    """True when a RESTORED (or detached) lot's own entry price sits inside the
+    price band of buy cell `i`.
+
+    A lot the grid itself bought lives at `filled[i]`. A restored lot - brought
+    back from the saved snapshot, or detached by a fresh ladder - lives at its
+    own key below LOT_KEY_OFFSET and is tied to no cell, so it used to be
+    invisible to the buy path: on 2026-12-05 a restored lot at cell 4 was
+    overwritten by a fresh buy at the same cell, the old lot stayed in
+    `positions` but vanished from `filled`, and it could never be sold again.
+    """
+    if not filled or not grids or i < 0 or i + 1 >= len(grids):
+        return False
+    lo, hi = grids[i], grids[i + 1]
+    for key, lot in filled.items():
+        try:
+            if int(key) > LOT_KEY_OFFSET:
+                continue          # a real cell index, not a restored lot
+            entry = float((lot or {}).get("price") or 0)
+        except Exception:
+            continue
+        if entry > 0 and lo <= entry < hi:
+            return True
+    return False
+
+def _cell_has_lot(filled, i, grids):
+    """True when buy cell `i` is already owned, so it must not buy again.
+
+    Either the grid bought that cell itself (`filled[i]`), or a restored lot's
+    entry price falls in that cell's band.
+    """
+    if not filled:
+        return False
+    try:
+        if i in filled:
+            return True
+    except TypeError:
+        pass
+    return _restored_lot_in_band(filled, i, grids)
 # Off by default so importing main.py (tests, tooling) never reads or writes a
 # real state file. The server entry point switches it on before anything runs.
 _PERSIST_ENABLED = False
@@ -3020,6 +3077,86 @@ def _persist_state():
         log("State save failed: " + str(err or (last.get("error") or "unknown")), "WARN")
     return bool(ok)
 
+def _clear_grid_book():
+    """Wipe every recorded lot. Returns how many were cleared.
+
+    `/kill` emptied `filled` but left `state["positions"]` populated, and
+    `_saved_lots()` prefers `positions` - so the snapshot kept every lot that had
+    just been sold and the next Start restored them (2026-12-05).
+    """
+    cleared = len(state.get("positions") or [])
+    state["positions"] = []
+    state["partial_positions"] = {}
+    state["grid_pairs"] = {}
+    state["active_pairs"] = []
+    return cleared
+
+def _forget_restore_cache():
+    """Make sure nothing in this process can hand the cleared lots back."""
+    _restore_cache["loaded"] = True      # never re-read the restore file
+    _restore_cache["snap"] = None
+    _restore_cache["applied"] = set()
+    _restore_cache["bootstrapped"] = True
+
+def start_over_reset(pair=None, paper=None):
+    """The owner's "start over": sell what the wallet really holds, then forget.
+
+    This is the ONE place that sells at market whatever the price. `/reset` is an
+    explicit owner-commanded flatten, not a grid exit - the grid's own rule
+    ("nothing ever sells at a loss for a grid lot") is untouched and every lot's
+    own 5x sell line still governs every normal sale.
+
+    It sells the wallet's real wrapped-BTC balance, never the recorded book: on
+    2026-12-05 the owner sold his BTC, pressed Start, and the bot restored six
+    lots he no longer owned because it trusted its own snapshot instead of the
+    chain.
+    """
+    pair = pair or state.get("pair") or "BTC/USDC"
+    if paper is None:
+        try:
+            paper = _grid_paper()
+        except Exception:
+            paper = None
+    sold_btc = 0.0
+    sold_usdc = 0.0
+    price = 0.0
+    try:
+        price = float(get_price(pair) or 0)
+    except Exception:
+        price = 0.0
+    try:
+        real_btc = float(sol_token_balance(SOL_TOKENS["BTC"]) or 0)
+    except Exception as e:
+        log("Start over: could not read the wallet's BTC balance: " + str(e), "WARN")
+        real_btc = 0.0
+    if real_btc > 0:
+        if place_order(pair, "sell", real_btc, paper=paper):
+            sold_btc = real_btc
+            sold_usdc = round(real_btc * price, 2) if price > 0 else 0.0
+            try:
+                record_trade("START-OVER-SELL", price, real_btc, pair=pair)
+            except Exception:
+                pass
+            log("[START OVER] Sold the wallet's real balance: "+str(real_btc)+" BTC"
+                +(" (~$"+str(sold_usdc)+")" if sold_usdc else "")
+                +" at market, on the owner's command", "WARN")
+        else:
+            log("[START OVER] Selling the wallet's "+str(real_btc)
+                +" BTC failed - the recorded book is cleared anyway", "ERROR")
+    else:
+        log("[START OVER] The wallet holds no BTC - nothing to sell", "INFO")
+    cleared = _clear_grid_book()
+    _forget_restore_cache()
+    state["running"] = False
+    # Force the snapshot NOW: the 20s persistence loop would otherwise leave the
+    # old book on disk long enough for the next Start to restore it.
+    saved = _persist_state()
+    log("[START OVER] Cleared "+str(cleared)+" recorded lot(s); the saved snapshot "
+        +("is empty" if saved else "could not be written"), "WARN")
+    return {"ok": True, "sold_btc": sold_btc,
+            "sold_usdc_estimate": sold_usdc, "cleared_lots": cleared,
+            "snapshot_saved": bool(saved)}
+
 # A snapshot older than this is stale for the LADDER ONLY. The lots the bot
 # holds are real coins and come back at any age; only the rungs around them are
 # rebuilt fresh at the current price.
@@ -3192,6 +3329,13 @@ def _execute_base_buy_if_needed(pair, gs, price, paper=None):
             if cell is None:
                 cell = gs["mid_idx"]
 
+            if _restored_lot_in_band(gs.get("filled") or {}, cell, grids):
+                # A restored lot already owns this price band: a base buy here
+                # would overwrite it and strand it (2026-12-05).
+                log(f"[{pair}] Base buy skipped - cell {cell} already holds a lot", "WARN")
+                gs["seeded"] = True
+                return
+
             base_amt = round(size / price, 6)
             if place_order(pair, "buy", base_amt, grid_idx=cell, paper=paper):
                 base_line = _grid_sell_price_for_fill(gs, cell, price)
@@ -3325,7 +3469,7 @@ def run_grid(sid=None):
                         # ── BUY ZONE: trailing buy (buy on bounce) ──
                         if is_buy_zone:
                             # Track the low
-                            if not trailing_buy_active and i not in filled:
+                            if not trailing_buy_active and not _cell_has_lot(filled, i, grids):
                                 trailing_buy_active = True
                                 trailing_low = price
                                 dip_occurred = False
@@ -3335,7 +3479,7 @@ def run_grid(sid=None):
                                     dip_occurred = True
                             dip_mult = 1.5 if state.get("dip_active") else 1.0
                             # Buy: immediately if no dip, or on 0.5% bounce if dipped
-                            if trailing_buy_active and i not in filled and size > 1:
+                            if trailing_buy_active and not _cell_has_lot(filled, i, grids) and size > 1:
                                 # Every reached level executes immediately on upward movement.
                                 should_buy = moving_up
                                 if should_buy:
@@ -3523,7 +3667,7 @@ def run_grid(sid=None):
                         # Fill ALL tracked drop_through_levels at/near the bottom (current price)
                         drop_through_levels.sort()
                         for gap_i in list(drop_through_levels):
-                            if gap_i in filled:
+                            if _cell_has_lot(filled, gap_i, grids):
                                 continue
                             # Check balance safety rail
                             current_bal = get_balance()
@@ -3547,7 +3691,7 @@ def run_grid(sid=None):
                 # General gap-fill (C1 downward + upward buy-on-the-way-up) when NOT in a consecutive drop
                 if not drop_through_active:
                     for gap_i in range(mid_idx + 1):
-                        if gap_i in filled:
+                        if _cell_has_lot(filled, gap_i, grids):
                             continue
 
                         # Downward gap-fill: price fell below level
@@ -5813,7 +5957,7 @@ function refresh() {
       }
     }
     document.getElementById("s-balance").textContent = d.balance > 0 ? "$" + (d.balance||0).toFixed(2) : "—";
-    document.getElementById("s-sol-balance").textContent = d.sol_balance > 0 ? "$" + d.sol_balance.toFixed(2) + " (USDC: $" + (d.sol_usdc||0).toFixed(2) + " USDT: $" + (d.sol_usdt||0).toFixed(2) + ")" : "—";
+    document.getElementById("s-sol-balance").textContent = d.sol_balance > 0 ? "$" + d.sol_balance.toFixed(2) + " (USDC: $" + (d.sol_usdc||0).toFixed(2) + " USDT: $" + (d.sol_usdt||0).toFixed(2) + " BTC: " + (d.sol_btc ? d.sol_btc.toFixed(6) : "0") + ")" : "—";
     var ap = (d.active_paper != null) ? d.active_paper : d.paper_trading;
     document.getElementById("s-mode").textContent = ap ? "📋 PAPER" : "🔴 LIVE";
     document.getElementById("s-mode").style.color = ap ? "var(--yellow)" : "var(--red)";
@@ -6150,6 +6294,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200,"application/json",json.dumps({"price":state.get("price",0),"running":state.get("running",False),"strategy":state.get("strategy",""),"pair":state.get("pair",""),"mode":state.get("mode",""),"paper_trading":state.get("paper_trading",True)}).encode())
                 return
             self.respond(200,"application/json",json.dumps(_state_payload(), default=str).encode())
+        elif path=="/reset":
+            if not self._auth_or_401(): return
+            if params.get("confirm", [""])[0].lower() != "true":
+                self.respond(400, "application/json", b'{"error":"confirmation required"}'); return
+            self.respond(200, "application/json", json.dumps(start_over_reset(params.get("pair", [""])[0] or None)).encode())
         elif path=="/chart_history":
             if not self._auth_or_401(): return
             pair = params.get("pair", [""])[0]
@@ -6627,6 +6776,12 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 self.respond(500, "application/json", b'{"error":"webhook processing failed"}')
             return
+        if path == "/reset":
+            if not self._auth_or_401(): return
+            if data.get("confirm") is not True:
+                self.respond(400, "application/json", b'{"error":"confirmation required"}'); return
+            result = start_over_reset(data.get("pair"))
+            self.respond(200, "application/json", json.dumps(result).encode()); return
         if path == "/kill":
             if not self._auth_or_401(): return
             if data.get("confirm") is not True:
@@ -6637,8 +6792,14 @@ class Handler(BaseHTTPRequestHandler):
                 for idx, pos in list(filled.items()):
                     if place_order(pair, "sell", pos["amount"], paper=_grid_paper()):
                         total_val += pos["amount"] * pos.get("price", 0); closed += 1; del filled[idx]
-            state["running"] = False; state["active_pairs"] = []
-            self.respond(200, "application/json", json.dumps({"closed": closed, "total_value": round(total_val, 2)}).encode()); return
+            # Selling the lots is only half of it: the recorded book has to go
+            # too, and the snapshot must be rewritten, or the next Start restores
+            # everything /kill just sold (2026-12-05).
+            cleared = _clear_grid_book()
+            _forget_restore_cache()
+            state["running"] = False
+            _persist_state()
+            self.respond(200, "application/json", json.dumps({"closed": closed, "total_value": round(total_val, 2), "cleared_lots": cleared}).encode()); return
         if path == "/config":
             if not self._auth_or_401(): return
             config_keys = ["risk_pct", "max_pos", "max_loss", "take_profit", "min_arb_spread", "stop_loss", "trailing_pct", "partial_sell_pct", "base_spread", "auto_compound", "stop_loss_enabled", "trailing_stop_enabled", "avg_down_enabled", "avg_down_max_lots", "avg_down_step_pct", "avg_down_size_multiplier"]
