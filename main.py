@@ -2819,6 +2819,74 @@ def _grid_fresh_at(gs, price):
     gs["sell_points"] = sorted(set(grids[mid + 1:]) | set(keep))
     return grids
 
+def _grid_lot_matches(p, key, price, amount, price_tol=1e-4, amt_tol=0.01):
+    """True when book entry `p` is the lot identified by key / price / amount.
+
+    The key alone is not enough. `_grid_detach_lots` re-keys `filled` below
+    LOT_KEY_OFFSET, but the matching `positions` entry can still carry its old
+    grid number, so a key-only comparison misses it and the lot stays in the
+    book after it sold - and comes back on the next restart (2026-12-07).
+    Entry price plus amount identify the same lot whatever its key says.
+    """
+    if not isinstance(p, dict):
+        return False
+    if (p.get("strategy") or "Grid") != "Grid":
+        return False
+    if key is not None:
+        try:
+            if p.get("grid") == key:
+                return True
+        except Exception:
+            pass
+    try:
+        ref = float(price)
+        got = float(p.get("price") or 0)
+    except Exception:
+        return False
+    if ref <= 0 or got <= 0:
+        return False
+    if abs(got - ref) > max(0.01, abs(ref) * price_tol):
+        return False
+    try:
+        ref_amt = float(amount)
+        got_amt = float(p.get("amount") or 0)
+    except Exception:
+        return True
+    if ref_amt <= 0 or got_amt <= 0:
+        return True
+    # A partly-sold lot keeps its original amount on the position row, so a
+    # position at least as big as the lot that sold is the same lot.
+    return got_amt >= ref_amt * (1.0 - amt_tol)
+
+
+def _grid_forget_sold_lot(positions, key, price, amount):
+    """The book entry of the lot that just sold, gone from `positions`.
+
+    Returns (positions_without_it, removed). Exactly one entry goes: a sell
+    closes one lot, so a twin at the same price is never dropped with it.
+    """
+    items = list(positions or [])
+    idx = -1
+    for i, p in enumerate(items):
+        if not isinstance(p, dict) or (p.get("strategy") or "Grid") != "Grid":
+            continue
+        try:
+            if p.get("grid") == key:
+                idx = i
+                break
+        except Exception:
+            continue
+    if idx < 0:
+        for i, p in enumerate(items):
+            if _grid_lot_matches(p, None, price, amount):
+                idx = i
+                break
+    if idx < 0:
+        return items, 0
+    del items[idx]
+    return items, 1
+
+
 def _grid_detach_lots(gs, positions=None):
     """After a fresh ladder the held lots are no longer a rung, so give each
     its own key below LOT_KEY_OFFSET: it cannot collide with a new buy cell
@@ -2826,16 +2894,32 @@ def _grid_detach_lots(gs, positions=None):
     filled = gs.get("filled") or {}
     if not filled:
         return {}
+    ordered = sorted(filled.items(), key=lambda kv: float(kv[1].get("price") or 0))
     remap, new = {}, {}
-    for n, (old_key, lot) in enumerate(sorted(
-            filled.items(), key=lambda kv: float(kv[1].get("price") or 0))):
+    for n, (old_key, lot) in enumerate(ordered):
         key = LOT_KEY_OFFSET - n
         remap[old_key] = key
         new[key] = lot
     gs["filled"] = new
     for p in (positions if positions is not None else state.get("positions", [])) or []:
-        if p.get("strategy") == "Grid" and p.get("grid") in remap:
-            p["grid"] = remap[p["grid"]]
+        if not isinstance(p, dict) or (p.get("strategy") or "Grid") != "Grid":
+            continue
+        try:
+            if p.get("grid") in remap:
+                p["grid"] = remap[p["grid"]]
+                continue
+        except TypeError:
+            pass
+        # The position's key can already be out of step with `filled` (a
+        # restore wrote one key, a shift renumbered the other), so match the
+        # lot itself - same entry price, same amount - and re-key it too. A
+        # position left on its old grid number can never be found again, and
+        # its lot stayed in the book after it sold (2026-12-07).
+        for old_key, lot in ordered:
+            if _grid_lot_matches(p, old_key, (lot or {}).get("price"),
+                                 (lot or {}).get("amount")):
+                p["grid"] = remap[old_key]
+                break
     return remap
 
 def _grid_shift_positions(positions, delta):
@@ -3031,6 +3115,102 @@ def _apply_restore(pair, gs):
         "and its own permanent sell point" % (pair, len(restored), cost), "INFO")
     return len(restored)
 
+# How far the restored book may exceed the wallet's real balance - dust and
+# rounding on the fill - before the extra lots are treated as phantoms. A buy
+# records the amount it asked for, but the wallet receives ~0.3% less (swap
+# fee), so the shortfall scales with the number of lots: the budget widens by
+# LOT_RECONCILE_TOLERANCE_PER_LOT per lot, never less than LOT_RECONCILE_TOLERANCE.
+LOT_RECONCILE_TOLERANCE = 0.01
+LOT_RECONCILE_TOLERANCE_PER_LOT = 0.005
+# A phantom is a whole lot that sold and stayed in the book; a fee shortfall is
+# dust. Never drop a lot smaller than this share of the wallet's real balance.
+LOT_RECONCILE_MIN_DROP_SHARE = 0.20
+_reconcile_state = {"done": False}
+
+
+def _reconcile_restored_lots(positions, wallet_amt, pair=None):
+    """Drop the lots the wallet cannot back, newest entries kept first.
+
+    A restored lot that sold but stayed in `state["positions"]` (2026-12-07)
+    is a phantom: the wallet holds less BTC than the book claims. Keep the
+    newest entries - the most recent buys are the ones the wallet is holding -
+    while their total stays within a per-lot budget of the wallet's real BTC,
+    drop the rest with a WARN, and take each dropped lot out of the pair's
+    `filled` book too so it cannot be sold again. Returns how many lots went.
+
+    The budget widens with the number of lots (each recorded amount is the
+    requested size, ~0.3% more than the wallet received after the swap fee), and
+    a lot is only ever dropped when it is big enough to be a whole phantom lot
+    rather than a fee shortfall.
+    """
+    try:
+        wallet = float(wallet_amt or 0)
+    except Exception:
+        wallet = 0.0
+    lots = [p for p in (positions or [])
+            if isinstance(p, dict) and (p.get("strategy") or "Grid") == "Grid"]
+    if wallet <= 0 or not lots:
+        return 0
+    tolerance = max(LOT_RECONCILE_TOLERANCE,
+                    LOT_RECONCILE_TOLERANCE_PER_LOT * len(lots))
+    budget = wallet * (1.0 + tolerance)
+    min_drop_amt = wallet * LOT_RECONCILE_MIN_DROP_SHARE
+    keep_ids, kept_amt = set(), 0.0
+    for p in reversed(lots):              # newest entry first
+        try:
+            amt = float(p.get("amount") or 0)
+        except Exception:
+            amt = 0.0
+        if amt > 0 and kept_amt + amt <= budget:
+            keep_ids.add(id(p))
+            kept_amt += amt
+        elif 0 < amt < min_drop_amt:
+            # Too small to be a phantom lot: a fee shortfall is dust, keep it.
+            keep_ids.add(id(p))
+            kept_amt += amt
+    dropped = [p for p in lots if id(p) not in keep_ids]
+    if not dropped:
+        return 0
+    state["positions"] = [p for p in (positions or [])
+                          if not isinstance(p, dict)
+                          or (p.get("strategy") or "Grid") != "Grid"
+                          or id(p) in keep_ids]
+    for gs in (state.get("grid_pairs") or {}).values():
+        if not isinstance(gs, dict):
+            continue
+        book = gs.get("filled") or {}
+        for k in list(book.keys()):
+            lot = book.get(k) or {}
+            for p in dropped:
+                if _grid_lot_matches(p, None, lot.get("price"), lot.get("amount")):
+                    del book[k]
+                    break
+    for p in dropped:
+        log("[%s] PHANTOM LOT dropped from the restored book: entry $%s amount %s - "
+            "the wallet holds %s BTC and cannot back it"
+            % (pair or state.get("pair", "?"), p.get("price"), p.get("amount"), wallet),
+            "WARN")
+    return len(dropped)
+
+
+def _reconcile_lots_once(pair=None):
+    """Trim the restored book to what the wallet can back, once per process.
+
+    The wallet's real BTC is only known after a balance read, so this waits for
+    one: until then it judges nothing.
+    """
+    if _reconcile_state.get("done"):
+        return 0
+    try:
+        wallet = float(state.get("sol_btc") or 0)
+    except Exception:
+        wallet = 0.0
+    if wallet <= 0:
+        return 0
+    _reconcile_state["done"] = True
+    return _reconcile_restored_lots(state.get("positions") or [], wallet, pair=pair)
+
+
 def _persist_state():
     """Write the live state where a restart can find it again, and record what
     actually happened (backend, path, time, lots, error) for the dashboard."""
@@ -3097,6 +3277,7 @@ def _forget_restore_cache():
     _restore_cache["snap"] = None
     _restore_cache["applied"] = set()
     _restore_cache["bootstrapped"] = True
+    _reconcile_state["done"] = False
 
 def start_over_reset(pair=None, paper=None):
     """The owner's "start over": sell what the wallet really holds, then forget.
@@ -3459,6 +3640,7 @@ def run_grid(sid=None):
                 gs["previous_price"] = price
 
                 bal = get_balance()
+                _reconcile_lots_once(pair)
                 effective_bal = bal + ((state.get("compound_profit", 0) or 0) if cfg.get("auto_compound", True) else 0)
                 min_order = max(5.0, float(cfg.get("min_order_usdc", 5)))  # $5 minimum per grid level
                 size = max(min_order, min(effective_bal*cfg["risk_pct"]/100, cfg["max_pos"])/levels)
@@ -3631,8 +3813,14 @@ def run_grid(sid=None):
                                             state["grid_filled"] = {k: v for k, v in filled.items()}
                                             break
                                         else:
+                                            _sold_lot = filled.get(buy_idx) or {}
                                             del filled[buy_idx]
-                                            state["positions"]=[p for p in state["positions"] if p.get("grid")!=buy_idx]
+                                            state["positions"], _sold_gone = _grid_forget_sold_lot(
+                                                state["positions"], buy_idx, buy_price,
+                                                _sold_lot.get("amount") or amt)
+                                            if _sold_gone:
+                                                log("["+pair+"] Level "+str(buy_idx)
+                                                    +" closed: its lot left the book too", "INFO")
                                             trailing_sell_active = False
                                             trailing_high = 0.0
                                             state["grid_trailing_active"] = False
