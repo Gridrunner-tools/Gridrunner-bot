@@ -3557,6 +3557,27 @@ def run_grid(sid=None):
                         if _sellable:
                                 for buy_idx in sorted(_sellable):
                                     amt = filled[buy_idx]["amount"]
+                                    # Never ask the DEX for more than the wallet really
+                                    # holds. The book can keep a hair more than the chain
+                                    # (rounding on the buy fill, dust from a transfer) and
+                                    # a swap for more than the balance fails with a custom
+                                    # program error - the live BTC grid then retried the
+                                    # same doomed sell every ~30s and could never exit
+                                    # (2026-12-05). Live only: paper sells are simulated
+                                    # against the paper balance, not the real wallet.
+                                    if not paper:
+                                        try:
+                                            _bal_key = {"BTC": "sol_btc", "USDC": "sol_usdc", "USDT": "sol_usdt"}.get(str(pair).split("/")[0], "")
+                                            _wallet_amt = float(state.get(_bal_key) or 0.0) if _bal_key else 0.0
+                                        except Exception:
+                                            _wallet_amt = 0.0
+                                        if _wallet_amt > 0 and _wallet_amt < amt:
+                                            log("["+pair+"] SELL amount capped to the wallet's real balance: "+str(round(_wallet_amt,6))+" (book said "+str(round(amt,6))+")", "WARN")
+                                            amt = _wallet_amt
+                                    if amt <= 0:
+                                        # Never send a zero-amount sell.
+                                        log("["+pair+"] SELL skipped for level "+str(buy_idx)+": nothing in the wallet to sell", "WARN")
+                                        continue
                                     buy_price = filled[buy_idx]["price"]
                                     if price <= buy_price:
                                         log(f"[{pair}] Take-profit/trailing-sell pullback to ${price:.2f} <= entry cost ${buy_price:.2f} for level {buy_idx}. HOLDING.", "WARN")
@@ -6042,6 +6063,12 @@ function refresh() {
       var trailActive = d.grid_trailing_active || false;
       var trailHigh = d.grid_trailing_high || 0;
       var trailingPct = 0.5;
+      // The topmost buy gap is the spacing of the grid the sell rungs belong to.
+      var buySpacingRef = 0;
+      for (var _bs = 1; _bs <= midIdx && _bs < gl.length; _bs++) {
+        var _bg = gl[_bs] - gl[_bs-1];
+        if (_bg > 0) buySpacingRef = _bg;
+      }
       document.getElementById("gdt-status").textContent = trailActive ? "🔴 TRAILING SELL ACTIVE" : "⏸ Waiting for sell zone";
       var html = '<div style="margin-top:12px">';
       var minP = gl[0], maxP = gl[gl.length-1], range = maxP - minP;
@@ -6092,7 +6119,14 @@ function refresh() {
         var gapColor = "var(--dim)";
         if (i > 0) {
           var isSellGap = i > midIdx;
-          var multiplier = isSellGap ? " (2x)" : " (1x)";
+          // The TRUE multiple of the buy spacing, never a hardcoded label: the
+          // sell rungs sit SELL_SPACING_MULT (5x) the buy spacing above the grid
+          // they belong to, and the ladder is a stack of grids that each carry
+          // their own spacing, so measure it off the ladder itself.
+          var refSpacing = isSellGap ? buySpacingRef : gapVal;
+          var multVal = refSpacing > 0 ? (gapVal / refSpacing) : 1;
+          var multTxt = Math.round(multVal * 10) / 10;
+          var multiplier = " (" + (multTxt % 1 === 0 ? multTxt.toFixed(0) : multTxt.toFixed(1)) + "x)";
           gapColor = isSellGap ? "#ff6b6b" : "#00ff9d";
           gapStr = "$" + gapVal.toFixed(2) + multiplier;
         }

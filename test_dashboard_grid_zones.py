@@ -35,8 +35,11 @@ def test_dashboard_contains_sell_side_gap_display():
 
 
 def test_dashboard_contains_per_level_spacing_multiplier():
-    # Verify we display the individual level spacings with multiplier (1x vs 2x)
-    assert 'multiplier = isSellGap ? " (2x)" : " (1x)"' in SOURCE or "isSellGap ? \" (2x)\" : \" (1x)\"" in SOURCE
+    # The multiplier must be MEASURED against the buy spacing, never hardcoded
+    # (the sell rows used to say "(2x)" whatever the ladder really was).
+    assert 'multiplier = isSellGap ? " (2x)" : " (1x)"' not in SOURCE
+    assert "var refSpacing = isSellGap ? buySpacingRef : gapVal;" in SOURCE
+    assert "var multVal = refSpacing > 0 ? (gapVal / refSpacing) : 1;" in SOURCE
     assert 'gapStr = "$" + gapVal.toFixed(2) + multiplier' in SOURCE
 
 
