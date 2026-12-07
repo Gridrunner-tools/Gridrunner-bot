@@ -2414,7 +2414,8 @@ def chart_history_for(pair):
         return samples
     return []
 def run_dca():
-    log("DCA started on "+state["pair"]+" ("+state["mode"].upper()+")")
+    pair = state["pair"]   # was an undefined name: NameError killed /start?strategy=dca
+    log("DCA started on "+pair+" ("+state["mode"].upper()+")")
     paper = _strategy_paper()
     buy_prices = []
     while state["running"] and state["strategy"]=="dca":
@@ -2426,7 +2427,7 @@ def run_dca():
             size = min(bal*cfg["risk_pct"]/100, cfg["max_pos"])
             if size > 1:
                 amt = round(size/price, 6)
-                if place_order(pair,"buy",amt, grid_idx=i, paper=paper):
+                if place_order(pair,"buy",amt, paper=paper):
                     buy_prices.append(price)
                     state["positions"].append({"price":price,"amount":amt,"strategy":"DCA"})
                     record_trade("DCA-BUY",price,amt, pair=pair)
@@ -2455,7 +2456,7 @@ def run_dca():
                 size = min(bal*cfg["risk_pct"]/100, cfg["max_pos"])
                 if size > 1:
                     amt = round(size/price,6)
-                    if place_order(pair,"buy",amt, grid_idx=i, paper=paper):
+                    if place_order(pair,"buy",amt, paper=paper):
                         buy_prices.append(price)
                         state["positions"].append({"price":price,"amount":amt,"strategy":"DCA"})
                         record_trade("DCA-BUY",price,amt, pair=pair)
@@ -2794,6 +2795,7 @@ def _grid_extend_down(gs, price):
     delta = len(new_buys)
     gs["grids"] = new_buys + list(grids)
     gs["mid_idx"] = int(gs.get("mid_idx", mid)) + delta
+    _grid_normalize_filled(gs)
     gs["filled"] = {int(k) + delta: v for k, v in (gs.get("filled") or {}).items()}
     gs["sell_points"] = sorted(set(gs.get("sell_points") or []) | set(fresh[mid + 1:]))
     return delta
@@ -2891,6 +2893,7 @@ def _grid_detach_lots(gs, positions=None):
     """After a fresh ladder the held lots are no longer a rung, so give each
     its own key below LOT_KEY_OFFSET: it cannot collide with a new buy cell
     (which would block that rung from ever buying again)."""
+    _grid_normalize_filled(gs)
     filled = gs.get("filled") or {}
     if not filled:
         return {}
@@ -2968,12 +2971,132 @@ def _cell_has_lot(filled, i, grids):
     """
     if not filled:
         return False
-    try:
-        if i in filled:
-            return True
-    except TypeError:
-        pass
+    for _k in (i, str(i)):
+        try:
+            if _k in filled:
+                return True
+        except TypeError:
+            continue
     return _restored_lot_in_band(filled, i, grids)
+
+
+def _grid_int_key(key):
+    """A `filled` key is a cell index (int) or a detached lot key (int, below
+    LOT_KEY_OFFSET). The saved snapshot is JSON, so a restored book came back
+    as {"3": lot} - string keys."""
+    try:
+        return int(key)
+    except Exception:
+        return key
+
+
+def _grid_normalize_filled(gs):
+    """Re-key `filled` with int keys, so a restored book compares equal to the
+    live cell indices.
+
+    Owner-visible bug (2026-12-07 15:29 UTC): after a restart the book came
+    back with string keys, `_cell_has_lot` could not see the lot at cell 3, the
+    grid bought cell 3 again and wrote the int key 3 next to the string key
+    "3"; the next save kept only one of them, so the lot bought at $47,120.72
+    stayed in `positions` but left `filled` - and the sell path reads `filled`
+    only, so it could never sell. Where both twins exist the newest lot wins.
+    """
+    filled = gs.get("filled")
+    if not isinstance(filled, dict) or not filled:
+        return gs.get("filled") or {}
+    fixed = {}
+    for k, v in filled.items():
+        fixed[_grid_int_key(k)] = v
+    gs["filled"] = fixed
+    return fixed
+
+
+def _grid_entry_matches(lot, entry):
+    """Same entry price? The `filled` lot is identified by its entry: a partial
+    sell reduces its amount while the position keeps the original one, so the
+    amount is a tie-breaker only, never a requirement."""
+    try:
+        lp = float((lot or {}).get("price") or 0)
+    except Exception:
+        return False
+    return lp > 0 and abs(lp - entry) <= entry * 1e-4
+
+
+def _grid_reattach_stranded_lots(gs, pair, positions=None):
+    """Self-heal: a held lot must ALWAYS be sellable.
+
+    Every Grid position needs its own `filled` entry, because the sell path
+    reads `filled` only. Each grid loop, any Grid position that no entry
+    matches (same key and entry price, else the same entry price and amount)
+    is re-attached under its own detached key with its own fixed sell line,
+    and the heal is WARN-logged. A buy that landed on an occupied cell can
+    therefore never strand a lot again.
+    """
+    filled = gs.get("filled")
+    if not isinstance(filled, dict):
+        return 0
+    book = positions if positions is not None else state.get("positions", [])
+    # Positions carry no pair tag, so with more than one gridded pair the book
+    # is ambiguous: heal only when this is the only pair holding lots.
+    for other, og in (state.get("grid_pairs") or {}).items():
+        if other != pair and (og or {}).get("filled"):
+            return 0
+    claimed = set()
+    healed = 0
+    for p in book or []:
+        if not isinstance(p, dict) or (p.get("strategy") or "Grid") != "Grid":
+            continue
+        try:
+            entry = float(p.get("price") or 0); amt = float(p.get("amount") or 0)
+        except Exception:
+            continue
+        if entry <= 0 or amt <= 0:
+            continue
+        own_key = _grid_int_key(p.get("grid"))
+        owner = None
+        if own_key not in claimed and _grid_entry_matches(filled.get(own_key), entry):
+            owner = own_key                      # its own entry, still in place
+        else:
+            # Same lot under another key (the key went stale): prefer one whose
+            # amount also matches, which keeps two same-price lots apart.
+            for k, lot in filled.items():
+                if k in claimed or not _grid_entry_matches(lot, entry):
+                    continue
+                if owner is None:
+                    owner = k
+                try:
+                    if abs(float((lot or {}).get("amount") or 0) - amt) <= max(amt * 1e-3, 1e-12):
+                        owner = k
+                        break
+                except Exception:
+                    pass
+        if owner is not None:
+            claimed.add(owner)
+            p["grid"] = owner
+            continue
+        key = LOT_KEY_OFFSET
+        while key in filled or key in claimed:
+            key -= 1
+        try:
+            line = float(p.get("sell_price") or 0)
+        except Exception:
+            line = 0.0
+        if line <= 0:
+            s = _grid_buy_spacing_for_price(gs, entry)
+            line = round(entry + SELL_SPACING_MULT * s, 2) if s > 0 else 0.0
+        filled[key] = {"price": entry, "amount": amt, "sell_price": line}
+        claimed.add(key)
+        p["grid"] = key
+        p["sell_price"] = line
+        healed += 1
+        log("[" + str(pair) + "] STRANDED LOT re-attached: " + str(round(amt, 6))
+            + " @ $" + str(round(entry, 2)) + " had no filled entry and could "
+            "never sell - re-attached at key " + str(key) + " with its own "
+            "sell line $" + str(line), "WARN")
+    if healed:
+        state["grid_filled"] = {k: v for k, v in filled.items()}
+    return healed
+
 # Off by default so importing main.py (tests, tooling) never reads or writes a
 # real state file. The server entry point switches it on before anything runs.
 _PERSIST_ENABLED = False
@@ -3569,6 +3692,8 @@ def run_grid(sid=None):
                 gs = state["grid_pairs"].get(pair)
                 if not gs: continue
                 _migrate_lot_sell_lines(gs, pair)
+                _grid_normalize_filled(gs)
+                _grid_reattach_stranded_lots(gs, pair)
                 grids = gs["grids"]; mid_idx = gs["mid_idx"]; filled = gs["filled"]
                 trailing_pct = state["config"].get("trailing_pct", 0.5); trailing_high = gs["trailing_high"]
                 trailing_sell_active = gs["trailing_sell_active"]
