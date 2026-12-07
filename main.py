@@ -3116,8 +3116,15 @@ def _apply_restore(pair, gs):
     return len(restored)
 
 # How far the restored book may exceed the wallet's real balance - dust and
-# rounding on the fill - before the extra lots are treated as phantoms.
+# rounding on the fill - before the extra lots are treated as phantoms. A buy
+# records the amount it asked for, but the wallet receives ~0.3% less (swap
+# fee), so the shortfall scales with the number of lots: the budget widens by
+# LOT_RECONCILE_TOLERANCE_PER_LOT per lot, never less than LOT_RECONCILE_TOLERANCE.
 LOT_RECONCILE_TOLERANCE = 0.01
+LOT_RECONCILE_TOLERANCE_PER_LOT = 0.005
+# A phantom is a whole lot that sold and stayed in the book; a fee shortfall is
+# dust. Never drop a lot smaller than this share of the wallet's real balance.
+LOT_RECONCILE_MIN_DROP_SHARE = 0.20
 _reconcile_state = {"done": False}
 
 
@@ -3127,9 +3134,14 @@ def _reconcile_restored_lots(positions, wallet_amt, pair=None):
     A restored lot that sold but stayed in `state["positions"]` (2026-12-07)
     is a phantom: the wallet holds less BTC than the book claims. Keep the
     newest entries - the most recent buys are the ones the wallet is holding -
-    while their total stays within LOT_RECONCILE_TOLERANCE of the wallet's real
-    BTC, drop the rest with a WARN, and take each dropped lot out of the pair's
+    while their total stays within a per-lot budget of the wallet's real BTC,
+    drop the rest with a WARN, and take each dropped lot out of the pair's
     `filled` book too so it cannot be sold again. Returns how many lots went.
+
+    The budget widens with the number of lots (each recorded amount is the
+    requested size, ~0.3% more than the wallet received after the swap fee), and
+    a lot is only ever dropped when it is big enough to be a whole phantom lot
+    rather than a fee shortfall.
     """
     try:
         wallet = float(wallet_amt or 0)
@@ -3139,7 +3151,10 @@ def _reconcile_restored_lots(positions, wallet_amt, pair=None):
             if isinstance(p, dict) and (p.get("strategy") or "Grid") == "Grid"]
     if wallet <= 0 or not lots:
         return 0
-    budget = wallet * (1.0 + LOT_RECONCILE_TOLERANCE)
+    tolerance = max(LOT_RECONCILE_TOLERANCE,
+                    LOT_RECONCILE_TOLERANCE_PER_LOT * len(lots))
+    budget = wallet * (1.0 + tolerance)
+    min_drop_amt = wallet * LOT_RECONCILE_MIN_DROP_SHARE
     keep_ids, kept_amt = set(), 0.0
     for p in reversed(lots):              # newest entry first
         try:
@@ -3147,6 +3162,10 @@ def _reconcile_restored_lots(positions, wallet_amt, pair=None):
         except Exception:
             amt = 0.0
         if amt > 0 and kept_amt + amt <= budget:
+            keep_ids.add(id(p))
+            kept_amt += amt
+        elif 0 < amt < min_drop_amt:
+            # Too small to be a phantom lot: a fee shortfall is dust, keep it.
             keep_ids.add(id(p))
             kept_amt += amt
     dropped = [p for p in lots if id(p) not in keep_ids]

@@ -98,12 +98,12 @@ def test_detach_lots_ignores_other_strategies():
 # ── 3. the restore reconcile ─────────────────────────────────────────────────
 
 def test_reconcile_drops_the_phantom_and_keeps_the_newest_lots():
-    """Wallet holds 0.002 BTC; the book claims 0.0023. The oldest entry (the
-    sold lot) is the one the wallet cannot back."""
+    """Wallet holds 0.002 BTC; the book claims 0.003. The oldest entry (the
+    sold lot, a whole lot at 0.001) is the one the wallet cannot back."""
     saved = _keep_state()
     try:
         main.state["grid_pairs"] = {}
-        phantom = _pos(43000.0, 0.0003, main.LOT_KEY_OFFSET - 0)
+        phantom = _pos(43000.0, 0.001, main.LOT_KEY_OFFSET - 0)
         newest = _pos(45000.0, 0.0005, main.LOT_KEY_OFFSET - 2)
         middle = _pos(44000.0, 0.0005, main.LOT_KEY_OFFSET - 1)
         old = _pos(43500.0, 0.001, main.LOT_KEY_OFFSET - 3)
@@ -140,6 +140,27 @@ def test_reconcile_keeps_a_book_within_tolerance():
         main.state["positions"] = [_pos(44000.0, 0.001, 0), _pos(45000.0, 0.001, 1)]
         assert main._reconcile_restored_lots(main.state["positions"], 0.00199) == 0
         assert len(main.state["positions"]) == 2, main.state["positions"]
+    finally:
+        _restore_state(saved)
+
+
+def test_reconcile_keeps_five_real_lots_recorded_before_the_swap_fee():
+    """A buy records what it asked for; the wallet receives ~0.3% less. Five
+    real lots are 1.5% over the wallet in total, which the old flat 1% budget
+    could not cover - the oldest real lot was dropped as a phantom and its
+    coins orphaned. The per-lot budget must keep all five."""
+    saved = _keep_state()
+    try:
+        main.state["grid_pairs"] = {}
+        amounts = [0.002] * 5
+        # The wallet holds 0.3% less than the recorded lots add up to.
+        wallet = sum(amounts) * (1.0 - 0.003)
+        main.state["positions"] = [
+            _pos(43000.0 + i * 500, amt, i) for i, amt in enumerate(amounts)
+        ]
+        dropped = main._reconcile_restored_lots(main.state["positions"], wallet)
+        assert dropped == 0, dropped
+        assert len(main.state["positions"]) == 5, main.state["positions"]
     finally:
         _restore_state(saved)
 
