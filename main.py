@@ -2682,10 +2682,159 @@ def _grid_buy_spacing_for_price(gs, price):
     return segs[-1][1]
 
 
-def _grid_sell_price_for_fill(gs, idx, fill_price):
-    """A buy's sell point belongs to that buy and is fixed at fill time:
+def _grid_block_rungs(block):
+    """The SELL_RUNG_COUNT display rungs of one stacked sell block."""
+    try:
+        start = float((block or {}).get("start") or 0)
+        step = float((block or {}).get("step") or 0)
+    except Exception:
+        return []
+    if start <= 0 or step <= 0:
+        return []
+    return [round(start + i * step, 2) for i in range(SELL_RUNG_COUNT)]
 
-        sell_price = fill_price + SELL_SPACING_MULT x its own grid's buy spacing
+
+def _grid_sell_blocks(gs):
+    """The stacked sell blocks of the ladder's shifted-down grids, lowest first.
+
+    Each block belongs to ONE grid added by a down-shift and carries that
+    grid's own sell rungs: `start`, then `step` apart, where
+    `step = SELL_SPACING_MULT x that grid's own buy spacing`. `next` is the rung
+    the next lot filled in that grid takes, so lots take the block's rungs in
+    fill order, one lot per rung, and a line is never shared.
+
+    A block whose rung range no longer fits the ladder (a fresh ladder, an
+    up-shift, a flat re-center) is dropped, so a stale block can never hand out
+    a price.
+    """
+    blocks = gs.get("sell_blocks")
+    if not isinstance(blocks, list) or not blocks:
+        return []
+    try:
+        mid = int(gs.get("mid_idx", -1))
+    except Exception:
+        return []
+    out = []
+    for b in blocks:
+        if not isinstance(b, dict):
+            continue
+        try:
+            lo = int(b.get("lo", -1)); hi = int(b.get("hi", -1))
+            start = float(b.get("start") or 0); step = float(b.get("step") or 0)
+        except Exception:
+            continue
+        if lo < 0 or hi < lo or hi > mid or start <= 0 or step <= 0:
+            continue
+        out.append(b)
+    out.sort(key=lambda b: int(b.get("lo", 0)))
+    return out
+
+
+def _grid_block_for_rung(gs, idx):
+    """The stacked sell block of the grid whose buy rung `idx` fired the buy."""
+    try:
+        idx = int(idx)
+    except Exception:
+        return None
+    for b in _grid_sell_blocks(gs):
+        if int(b["lo"]) <= idx <= int(b["hi"]):
+            return b
+    return None
+
+
+def _grid_highest_sell_line(gs):
+    """The highest sell line already in the ladder: a new grid stacks above it."""
+    best = 0.0
+    for p in (gs.get("sell_points") or []):
+        try:
+            best = max(best, float(p))
+        except Exception:
+            pass
+    for lot in (gs.get("filled") or {}).values():
+        try:
+            best = max(best, float((lot or {}).get("sell_price") or 0))
+        except Exception:
+            pass
+    for b in _grid_sell_blocks(gs):
+        try:
+            used = max(0, int(b.get("next") or 0))
+            if used:
+                best = max(best, float(b["start"]) + (used - 1) * float(b["step"]))
+        except Exception:
+            pass
+    if best <= 0:
+        # No sell line on record: the top rung of the ladder is still above it.
+        try:
+            best = float((gs.get("grids") or [0])[-1])
+        except Exception:
+            best = 0.0
+    return best
+
+
+def _grid_shift_sell_blocks(gs, delta):
+    """The ladder grew by `delta` buy rungs at the bottom, so every block's rung
+    range moves up with it. No block price is touched."""
+    try:
+        delta = int(delta)
+    except Exception:
+        return
+    if delta <= 0:
+        return
+    for b in (gs.get("sell_blocks") or []):
+        if not isinstance(b, dict):
+            continue
+        try:
+            b["lo"] = int(b.get("lo", 0)) + delta
+            b["hi"] = int(b.get("hi", 0)) + delta
+        except Exception:
+            pass
+
+
+def _grid_stack_sell_block(gs, delta, anchor, spread, levels):
+    """Give the grid a down-shift just added its OWN sell block, ABOVE every
+    sell line already in the ladder.
+
+    Owner (2026-12-07): "Once it shifts down because the price drops it makes
+    another grid but only buy rungs, and each new grid's sell levels start
+    above the original grid" ... "I want more profit on a big dip."
+
+    first rung = highest existing sell line + SELL_SPACING_MULT x its own
+    spacing, then SELL_SPACING_MULT x its own spacing apart. Never below the
+    original grid's sell zone, never shared with another grid.
+    Returns the block, or None when it cannot be built.
+    """
+    try:
+        delta = int(delta); anchor = float(anchor)
+        spread = float(spread); levels = int(levels)
+    except Exception:
+        return None
+    if delta <= 0 or anchor <= 0 or spread <= 0 or levels < 2:
+        return None
+    step = round(SELL_SPACING_MULT * (anchor * spread * 2 / levels), 4)
+    if step <= 0:
+        return None
+    start = round(_grid_highest_sell_line(gs) + step, 2)
+    if start <= 0:
+        return None
+    block = {"lo": 0, "hi": delta - 1, "anchor": round(anchor, 4),
+             "start": start, "step": step, "next": 0}
+    blocks = [b for b in (gs.get("sell_blocks") or []) if isinstance(b, dict)]
+    gs["sell_blocks"] = [block] + blocks
+    return block
+
+
+def _grid_sell_price_for_fill(gs, idx, fill_price):
+    """The sell line of a lot bought on rung `idx`, written once at fill time.
+
+    Grid 1 (the original grid) keeps the owner's 2026-12-05 rule:
+
+        sell_price = fill_price + SELL_SPACING_MULT x grid 1's buy spacing
+
+    A grid added by a down-shift does NOT sell at its own (lower) natural
+    prices - those would sit below the original grid's sell zone. Its lots take
+    the next rung of that grid's own stacked block, in fill order, so a lot's
+    line is always above every line that came before it
+    (SPEC_stacked_sells.md, owner 2026-12-07).
 
     Written once, never recomputed, re-derived, moved or rounded to a rung.
     0.0 means "no line known": the lot is held, never sold.
@@ -2696,6 +2845,19 @@ def _grid_sell_price_for_fill(gs, idx, fill_price):
         return 0.0
     if fill_price <= 0:
         return 0.0
+    block = _grid_block_for_rung(gs, idx)
+    if block is not None:
+        try:
+            rung = max(0, int(block.get("next") or 0))
+            start = float(block.get("start") or 0)
+            step = float(block.get("step") or 0)
+        except Exception:
+            rung, start, step = 0, 0.0, 0.0
+        if start > 0 and step > 0:
+            line = round(start + rung * step, 2)
+            block["next"] = rung + 1
+            if line > fill_price:
+                return line
     s = _grid_buy_spacing_for_rung(gs, idx)
     if s <= 0:
         return 0.0
@@ -2744,10 +2906,12 @@ def _migrate_lot_sell_lines(gs, pair=None):
             entry = 0.0
         if have > 0 or entry <= 0:
             continue
-        s = _grid_buy_spacing_for_price(gs, entry)
-        if s <= 0:
+        # Same rule as a live fill, so a lot held in a shifted-down grid gets a
+        # rung of that grid's stacked block, never a line under the original.
+        line = _grid_sell_price_for_fill(gs, idx, entry)
+        if line <= 0:
             continue
-        line = round(entry + SELL_SPACING_MULT * s, 2)
+        s = _grid_buy_spacing_for_rung(gs, idx) or 0.0
         lot["sell_price"] = line
         for p in positions:
             if not isinstance(p, dict) or (p.get("strategy") or "Grid") != "Grid":
@@ -2769,7 +2933,10 @@ def _migrate_lot_sell_lines(gs, pair=None):
 
 def _grid_extend_down(gs, price):
     """A downward shift is EXTEND-ONLY: it adds a grid's worth of buy rungs
-    below the lowest buy rung, plus that grid's own sell rungs.
+    below the lowest buy rung, and nothing else downward - that grid's sell
+    block STACKS above the highest sell line already in the ladder
+    (SPEC_stacked_sells.md, owner 2026-12-07: "each new grid's sell levels
+    start above the original grid").
 
     Owner (2026-12-05): "It better dynamically shift down (leaving the original
     sell points IN PLACE". Not one existing rung - buy or sell - is moved,
@@ -2797,7 +2964,14 @@ def _grid_extend_down(gs, price):
     gs["mid_idx"] = int(gs.get("mid_idx", mid)) + delta
     _grid_normalize_filled(gs)
     gs["filled"] = {int(k) + delta: v for k, v in (gs.get("filled") or {}).items()}
-    gs["sell_points"] = sorted(set(gs.get("sell_points") or []) | set(fresh[mid + 1:]))
+    # The new grid's sells are NOT its natural (lower) rungs - those would land
+    # under the original grid's sell zone. They STACK above every line already
+    # in the ladder (SPEC_stacked_sells.md, 2026-12-07).
+    _grid_shift_sell_blocks(gs, delta)
+    block = _grid_stack_sell_block(gs, delta, fresh[mid], spread, levels)
+    if block:
+        gs["sell_points"] = sorted(set(gs.get("sell_points") or [])
+                                   | set(_grid_block_rungs(block)))
     return delta
 
 def _grid_fresh_at(gs, price):
@@ -2818,6 +2992,7 @@ def _grid_fresh_at(gs, price):
     keep = list(gs.get("sell_points") or []) if held else []
     gs["grids"] = grids
     gs["mid_idx"] = mid
+    gs["sell_blocks"] = []      # a clean ladder: one grid, its own sell rungs
     gs["sell_points"] = sorted(set(grids[mid + 1:]) | set(keep))
     return grids
 
@@ -6546,6 +6721,24 @@ function refresh() {
         html += '<span style="font-family:monospace;font-weight:600;color:' + gapColor + ';font-size:11px">' + gapStr + '</span>';
         html += '<span style="color:' + (isFilled ? "#00ff9d" : isCur ? "#3399ff" : "var(--text)") + '">' + status + '</span>';
         html += '<span style="text-align:right;font-family:monospace;font-size:11px;color:' + (dist > 0 ? "#ff6b6b" : dist < 0 ? "#00ff9d" : "var(--dim)") + '">' + distStr + '</span></div>';
+      }
+      // Stacked sells: every grid a down-shift added owns its own block of sell
+      // rungs ABOVE all the lines already in the ladder, so they sit above the
+      // top ladder rung and are drawn here as their own rows.
+      var stackSells = ((gridPairData && gridPairData.grid_sell_points) || d.grid_sell_points || []).slice().sort(function(a, b) { return a - b; });
+      var stackTopRung = gl[gl.length - 1];
+      for (var si = stackSells.length - 1; si >= 0; si--) {
+        var sp = Number(stackSells[si]);
+        if (!(sp > stackTopRung)) continue;
+        var sGap = si > 0 ? (sp - Number(stackSells[si - 1])) : 0;
+        var sDist = curPrice > 0 ? (sp - curPrice) : 0;
+        var sDistStr = sDist > 0 ? "+$" + sDist.toFixed(0) : sDist < 0 ? "-$" + Math.abs(sDist).toFixed(0) : "—";
+        html += '<div style="display:grid;grid-template-columns:80px 80px 80px 1fr 80px;gap:4px;align-items:center;padding:5px 8px;border-radius:4px;margin-bottom:2px;font-size:12px;background:#ff6b6b12;border-left:2px solid #ff6b6b">';
+        html += '<span style="font-weight:600;color:#ff6b6b;font-size:9px;text-transform:uppercase">SELL (stacked)</span>';
+        html += '<span style="font-family:monospace;font-weight:600">$' + sp.toFixed(2) + '</span>';
+        html += '<span style="font-family:monospace;font-weight:600;color:#ff6b6b;font-size:11px">' + (sGap > 0 ? "$" + sGap.toFixed(2) : "—") + '</span>';
+        html += '<span style="color:#ff6b6b">Stacked sell line</span>';
+        html += '<span style="text-align:right;font-family:monospace;font-size:11px;color:' + (sDist > 0 ? "#ff6b6b" : "#00ff9d") + '">' + sDistStr + '</span></div>';
       }
       document.getElementById("grid-details-body").innerHTML = html;
     } else {

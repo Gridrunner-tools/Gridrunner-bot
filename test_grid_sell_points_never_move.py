@@ -5,11 +5,11 @@ further apart than the buys.
      initial, 5 buys and 5 sells..the sells spaced 5x further apart than the
      buys"
 
-The sell rungs are the sell points. A lot sells at the LOWEST sell point above
-its own entry, whichever grid created that point. A downward shift extends the
-buy side only - every original sell point is byte-identical afterwards - and an
-upward shift past the top sell point starts a clean grid at the new price.
-Nothing ever sells below a lot's own entry.
+The sell rungs are the sell points. A downward shift extends the buy side
+only - every original sell point is byte-identical afterwards - and the grid it
+adds stacks its own five sell rungs ABOVE them (SPEC_stacked_sells.md,
+2026-12-07). An upward shift past the top sell point starts a clean grid at the
+new price. Nothing ever sells below a lot's own entry.
 """
 import os
 import sys
@@ -104,15 +104,22 @@ def test_shift_down_is_idempotent_while_the_price_is_inside():
     assert main._grid_extend_down(gs, 85.0) == 0
 
 
-def test_new_grids_add_their_own_sell_points_ordered_by_price():
+def test_new_grids_stack_their_sell_points_above_the_original_zone():
     gs = _gs(100.0, 0.05, 5, {1: {"price": 96.0, "amount": 1.0}})
+    original = list(gs["sell_points"])
     main._grid_extend_down(gs, 80.0)
     pts = gs["sell_points"]
     assert pts == sorted(pts), "sell points are a sorted set of prices"
     assert len(pts) == 10, pts
-    # a lot bought on the new grid gets ITS OWN line, 5x that grid's spacing
+    # every original line is untouched, and the new grid's five sit ABOVE them
+    # (SPEC_stacked_sells.md: a shift down adds buys only)
+    assert pts[:5] == original, pts
+    assert all(p > original[-1] for p in pts[5:]), pts
+    # a lot bought on the new grid takes the first rung of its own block
     s_new = main._grid_buy_spacing_for_rung(gs, 0)
-    assert main._grid_sell_price_for_fill(gs, 0, 79.2) == round(79.2 + 5 * s_new, 2)
+    block = main._grid_sell_blocks(gs)[0]
+    assert abs(block["step"] - 5 * s_new) < 1e-3, (block, s_new)
+    assert main._grid_sell_price_for_fill(gs, 0, 79.2) == round(block["start"], 2)
 
 
 # ── up-shift: a clean grid at the new price ─────────────────────────────────
