@@ -11,6 +11,10 @@ separate from the original one."
 
 written once at fill time, never recomputed, and a lot exits only at its own
 line. There is no shared pool of sell points any more.
+
+SPEC_stacked_sells.md (2026-12-07) amends this for grids added by a down-shift
+only: those lots take the next rung of that grid's own sell block, stacked
+ABOVE every line already in the ladder. Grid 1 keeps the rule above.
 """
 import json
 import os
@@ -30,7 +34,6 @@ SHIFT_ANCHOR = 42_596.61
 ORIGINAL_BUYS = [43_477.37, 44_073.13, 44_668.88, 45_264.64, 45_860.39]
 ORIGINAL_LINES = [46_456.15, 47_051.91, 47_647.66, 48_243.42, 48_839.17]
 SHIFT_BUYS = [40_383.18, 40_936.54, 41_489.89, 42_043.25, 42_596.61]
-SHIFT_LINES = [43_149.99, 43_703.35, 44_256.70, 44_810.06, 45_363.42]
 
 
 def _gs(anchor=ORIGINAL_ANCHOR, spread=LIVE_SPREAD, levels=LIVE_LEVELS, lots=None):
@@ -62,12 +65,23 @@ def test_original_grid_lines_match_the_spec():
         assert abs(got - want) <= 0.02, (buy, got, want)
 
 
-def test_shifted_grid_lines_match_the_spec_and_use_its_own_spacing():
+def test_shifted_grid_lots_stack_above_the_original_grid():
+    """SPEC_stacked_sells.md (2026-12-07): a grid added by a down-shift sells
+    from its own block ABOVE every line already in the ladder, never at its own
+    (lower) natural prices."""
     gs = _gs()
     assert main._grid_extend_down(gs, SHIFT_ANCHOR) == len(SHIFT_BUYS)
-    for idx, (buy, want) in enumerate(zip(SHIFT_BUYS, SHIFT_LINES)):
-        got = main._grid_sell_price_for_fill(gs, idx, buy)
-        assert abs(got - want) <= 0.05, (buy, got, want)
+    block = main._grid_sell_blocks(gs)[0]
+    top_original = max(gs["sell_points"][:5])
+    assert block["start"] > top_original, (block, top_original)
+    s_new = main._grid_buy_spacing_for_rung(gs, 0)
+    assert abs(block["step"] - 5 * s_new) < 1e-3, (block, s_new)
+    lines = [main._grid_sell_price_for_fill(gs, idx, buy)
+             for idx, buy in enumerate(SHIFT_BUYS)]
+    for n, line in enumerate(lines):
+        assert abs(line - round(block["start"] + n * block["step"], 2)) <= 0.01, (n, line)
+        assert line > top_original, (SHIFT_BUYS[n], line, top_original)
+    assert lines == sorted(lines) and len(set(lines)) == len(lines), lines
 
 
 def test_a_lot_on_each_grid_exits_at_its_own_different_line():
@@ -76,7 +90,7 @@ def test_a_lot_on_each_grid_exits_at_its_own_different_line():
     main._grid_extend_down(gs, SHIFT_ANCHOR)
     new = _fill(gs, 0, 42_532.46)           # shifted grid lot
     assert abs(old - 47_081.54) <= 0.02, old
-    assert abs(new - 45_299.27) <= 0.05, new
+    assert new > max(gs["sell_points"][:5]), new   # stacked, above grid 1's zone
     assert old != new, "two lots must never share a sell line"
 
 
