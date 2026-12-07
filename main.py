@@ -3301,6 +3301,9 @@ def _reconcile_restored_lots(positions, wallet_amt, pair=None):
     for gs in (state.get("grid_pairs") or {}).values():
         if not isinstance(gs, dict):
             continue
+        # A restore path: even with every lot dropped, no base buy lands on
+        # top of a book that was restored (owner rule, 2026-12-07).
+        gs["seeded"] = True
         book = gs.get("filled") or {}
         for k in list(book.keys()):
             lot = book.get(k) or {}
@@ -3578,6 +3581,12 @@ def _bootstrap_state():
     held = state.get("positions") or []
     held_cost = sum(float(p.get("price") or 0) * float(p.get("amount") or 0)
                     for p in held)
+    # OWNER RULE (2026-12-07): no base buy while any lot is held - `seeded`
+    # must hold on every restore path.
+    if held:
+        for _gs in (state.get("grid_pairs") or {}).values():
+            if isinstance(_gs, dict):
+                _gs["seeded"] = True
     _record_restore(source="state_store", found=True, mode="full",
                     snapshot_age_seconds=age, lots_restored=len(held),
                     cost_usd=held_cost,
@@ -3600,10 +3609,77 @@ def _start_state_persistence(interval=20):
     threading.Thread(target=_loop, daemon=True).start()
     log("State persistence on (every %ds)" % interval, "INFO")
 
+def _grid_held_entry_prices(gs):
+    """Every entry price the pair's own book is holding."""
+    out = []
+    for lot in ((gs or {}).get("filled") or {}).values():
+        if not isinstance(lot, dict):
+            continue
+        try:
+            entry = float(lot.get("price") or 0)
+        except Exception:
+            entry = 0.0
+        if entry > 0:
+            out.append(entry)
+    return out
+
+
+def _grid_lowest_held_entry(gs):
+    """The cheapest entry the pair's book is holding, or 0.0 when flat."""
+    entries = _grid_held_entry_prices(gs)
+    return min(entries) if entries else 0.0
+
+
+def _grid_entry_spacing_ok(gs, idx, price):
+    """OWNER RULE (2026-12-07): a new lot opens only at least one rung spacing
+    below the cheapest lot already held -
+
+        price <= lowest_held_entry - buy_spacing
+
+    so the entries come out a rung apart and their own 5x sell lines exit in
+    steps instead of dumping four lots inside one $158 window. Fewer buys is
+    the intended trade-off. A flat book has nothing to spread against.
+    """
+    try:
+        price = float(price)
+    except Exception:
+        return False
+    lowest = _grid_lowest_held_entry(gs)
+    if lowest <= 0:
+        return True
+    try:
+        spacing = float(_grid_buy_spacing_for_rung(gs, idx) or 0)
+    except Exception:
+        spacing = 0.0
+    if spacing <= 0:
+        grids = (gs or {}).get("grids") or []
+        try:
+            i = int(idx)
+            if 0 <= i < len(grids) - 1:
+                spacing = float(grids[i + 1]) - float(grids[i])
+        except Exception:
+            spacing = 0.0
+    if spacing <= 0:
+        return True                  # no ladder spacing known: nothing to enforce
+    return price <= lowest - spacing
+
+
 def _execute_base_buy_if_needed(pair, gs, price, paper=None):
-    """Execute base buy on start / re-center if not already seeded."""
+    """Execute base buy on start / re-center if not already seeded.
+
+    OWNER RULE (2026-12-07): no base buy while any lot is held. A start with
+    lots in the book restores them and buys nothing.
+    """
     if paper is None:
         paper = _strategy_paper()
+    held = _grid_held_entry_prices(gs)
+    if held:
+        if not gs.get("seeded"):
+            log("[%s] Base buy skipped - %d lot(s) already held, cheapest entry "
+                "$%s; the book is kept and nothing is bought"
+                % (pair, len(held), round(min(held), 2)), "INFO")
+        gs["seeded"] = True
+        return
     if not gs.get("seeded"):
         if price <= 0:
             return
@@ -3789,6 +3865,15 @@ def run_grid(sid=None):
                             if trailing_buy_active and not _cell_has_lot(filled, i, grids) and size > 1:
                                 # Every reached level executes immediately on upward movement.
                                 should_buy = moving_up
+                                if should_buy and not _grid_entry_spacing_ok(gs, i, price):
+                                    # Owner rule (2026-12-07): entries stay a full
+                                    # rung below the cheapest lot held, so the 5x
+                                    # sell lines come out one rung apart.
+                                    log("["+pair+"] BUY held back at level "+str(i)+" @ $"
+                                        +str(round(price,2))+" - cheapest lot held $"
+                                        +str(round(_grid_lowest_held_entry(gs),2))
+                                        +", a new entry needs a full rung below it", "DEBUG")
+                                    should_buy = False
                                 if should_buy:
                                     amt = round(size*dip_mult/price,6)
                                     if place_order(pair,"buy",amt, grid_idx=i, paper=paper):
@@ -4009,6 +4094,8 @@ def run_grid(sid=None):
                                 log(f"[{pair}] Safety rail: Insufficient balance to place order for level {gap_i} during recovery (balance: ${current_bal:.2f}, level size: ${size:.2f}). Skipping.", "WARN")
                                 continue
 
+                            if not _grid_entry_spacing_ok(gs, gap_i, price):
+                                continue
                             gap_amt = round(size / price, 6)
                             if place_order(pair, "buy", gap_amt, grid_idx=gap_i, paper=paper):
                                 own_line = _grid_sell_price_for_fill(gs, gap_i, price)
@@ -4041,6 +4128,8 @@ def run_grid(sid=None):
                                 log(f"[{pair}] Safety rail: Insufficient balance to place order for level {gap_i} (balance: ${current_bal:.2f}, level size: ${size:.2f}). Skipping.", "WARN")
                                 continue
 
+                            if not _grid_entry_spacing_ok(gs, gap_i, price):
+                                continue
                             gap_amt = round(size / price, 6)
                             if place_order(pair, "buy", gap_amt, grid_idx=gap_i, paper=paper):
                                 own_line = _grid_sell_price_for_fill(gs, gap_i, price)

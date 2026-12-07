@@ -164,7 +164,11 @@ def test_bug3_usdc_only_sizing_in_solana():
     assert gs["seeded"] is True, "seeded flag should be True on success"
 
     # Reset seeded flag and verify with high USDC (e.g. 500.0 USDC)
+    # A flat book: no base buy lands while any lot is held (owner rule,
+    # 2026-12-07), so the book is emptied for this second seed.
     gs["seeded"] = False
+    gs["filled"].clear()
+    state["positions"] = []
     placed_sizes.clear()
     state["sol_usdc"] = 500.0
     # Sizing: (500 * 10%) / 5 = 10.0 USD level size. 10.0 > 5.0 -> 10.0 USD size!
