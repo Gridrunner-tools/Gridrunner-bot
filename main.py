@@ -3870,8 +3870,8 @@ def _execute_base_buy_if_needed(pair, gs, price, paper=None):
         min_order = max(5.0, float(cfg.get("min_order_usdc", 5) or 5.0))
         levels = int(gs.get("levels", 5) or 5)
         risk_pct = float(cfg.get("risk_pct", 2.0) or 2.0)
-        max_pos = float(cfg.get("max_pos", 500.0) or 500.0)
-        size = max(min_order, min(effective_bal * risk_pct / 100, max_pos) / levels)
+        # No max_pos ceiling on grid lots (owner 2026-12-07): lots scale with the balance.
+        size = max(min_order, effective_bal * risk_pct / 100 / levels)
 
         if size > 1:
             grids = gs["grids"]
@@ -4019,7 +4019,7 @@ def run_grid(sid=None):
                 _reconcile_lots_once(pair)
                 effective_bal = bal + ((state.get("compound_profit", 0) or 0) if cfg.get("auto_compound", True) else 0)
                 min_order = max(5.0, float(cfg.get("min_order_usdc", 5)))  # $5 minimum per grid level
-                size = max(min_order, min(effective_bal*cfg["risk_pct"]/100, cfg["max_pos"])/levels)
+                size = max(min_order, effective_bal*cfg["risk_pct"]/100/levels)  # no max_pos ceiling (owner 2026-12-07)
                 for i,g in enumerate(grids[:-1]):
                     ng = grids[i+1]
                     if (g <= price < ng) or (i in crossed_buy_indices):
@@ -7177,7 +7177,8 @@ class Handler(BaseHTTPRequestHandler):
                     state["grid_pairs"][wpair] = {"grids":grids,"mid_idx":mid_idx,"filled":{}}
                     if wpair not in state.get("active_pairs",[]): state["active_pairs"].append(wpair)
                 bal = get_balance()
-                sz = min(bal*cfg["risk_pct"]/100, cfg["max_pos"])/5
+                min_order = max(5.0, float(cfg.get("min_order_usdc", 5) or 5.0))
+                sz = max(min_order, bal*cfg["risk_pct"]/100/5)  # no max_pos ceiling (owner 2026-12-07)
                 amt = round(sz/wprice,6)
                 if place_order(wpair,"buy",amt, paper=_grid_paper()):
                     for i,g in enumerate(grids[:-1]):
@@ -7290,7 +7291,8 @@ class Handler(BaseHTTPRequestHandler):
                     state["grid_pairs"][wpair] = {"grids":grids,"mid_idx":mid_idx,"filled":{}}
                     if wpair not in state.get("active_pairs",[]): state["active_pairs"].append(wpair)
                 bal = get_balance()
-                sz = min(bal*cfg["risk_pct"]/100, cfg["max_pos"])/5
+                min_order = max(5.0, float(cfg.get("min_order_usdc", 5) or 5.0))
+                sz = max(min_order, bal*cfg["risk_pct"]/100/5)  # no max_pos ceiling (owner 2026-12-07)
                 amt = round(sz/wprice,6)
                 if place_order(wpair,"buy",amt, paper=_grid_paper()):
                     for i,g in enumerate(grids[:-1]):
@@ -7518,7 +7520,8 @@ class Handler(BaseHTTPRequestHandler):
                     state["grid_pairs"][wpair] = {"grids":grids,"mid_idx":mid_idx,"filled":{}}
                     if wpair not in state.get("active_pairs",[]): state["active_pairs"].append(wpair)
                 bal = get_balance()
-                sz = min(bal*cfg["risk_pct"]/100, cfg["max_pos"])/5
+                min_order = max(5.0, float(cfg.get("min_order_usdc", 5) or 5.0))
+                sz = max(min_order, bal*cfg["risk_pct"]/100/5)  # no max_pos ceiling (owner 2026-12-07)
                 amt = round(sz/wprice,6)
                 if place_order(wpair,"buy",amt, paper=_grid_paper()):
                     for i,g in enumerate(grids[:-1]):

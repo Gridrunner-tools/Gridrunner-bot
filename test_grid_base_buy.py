@@ -64,7 +64,7 @@ def test_base_buy_on_start_registers_once_and_does_not_refire():
     effective_bal = bal + (state.get("compound_profit", 0) if cfg.get("auto_compound", True) else 0)
     min_order = max(5.0, float(cfg.get("min_order_usdc", 5)))
     levels = gs["levels"]
-    size = max(min_order, min(effective_bal * cfg["risk_pct"] / 100, cfg["max_pos"]) / levels)
+    size = max(min_order, effective_bal * cfg["risk_pct"] / 100 / levels)  # no max_pos ceiling (owner 2026-12-07)
     
     price = gs["price"]
     assert price > 0
