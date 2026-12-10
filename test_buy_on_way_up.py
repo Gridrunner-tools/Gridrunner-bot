@@ -167,7 +167,48 @@ def test_place_order_duplicate_guard_with_grid_idx():
     print("PASS test_place_order_duplicate_guard_with_grid_idx")
 
 
+def test_bottom_rung_still_fills_when_price_is_under_the_ladder():
+    """2026-12-10 live bug: BTC fell to $47,429 and bounced to $48,181 with no
+    buy. Under the lowest rung no band contains the price and no crossing can
+    be detected (a crossed level must be <= price), while the ladder only
+    extends at grids[0]*0.98 - so the grid went dead between the two."""
+    import main
+    grids = [48254.983, 48901.321, 49547.6591, 50193.9971, 50840.3351,
+             53425.6872, 56657.3773, 59889.0674, 63120.7575, 66352.4476]
+    mid_idx = 4
+    filled = {}
+    low, back = 47429.1476, 48181.5712
+
+    assert low > grids[0] * 0.98, "the low stayed above the 2% ladder-extend trigger"
+    crossed_down = main._grid_crossed_buy_indices(grids, mid_idx, filled, 48260.0, low)
+    crossed_up = main._grid_crossed_buy_indices(grids, mid_idx, filled, low, back)
+    assert crossed_down == set()
+    assert crossed_up == set()   # the bounce never regained 48,254.98
+
+    # the bottom rung is live anyway, so the bounce fills it
+    assert main._grid_buy_rung_hit(grids, 0, low, crossed_down) is True
+    assert main._grid_buy_rung_hit(grids, 0, back, crossed_up) is True
+    for i in range(1, mid_idx + 1):
+        assert main._grid_buy_rung_hit(grids, i, back, crossed_up) is False
+
+    # ordinary behaviour untouched: band test and upward crossings still work
+    assert main._grid_buy_rung_hit(grids, 2, 49600.0) is True
+    assert main._grid_buy_rung_hit(grids, 2, 49400.0) is False
+    assert main._grid_buy_rung_hit(grids, 3, 50100.0, {3}) is True
+    assert main._grid_buy_rung_hit(grids, 3, 50100.0, set()) is False
+    # a lot already on the rung is blocked by the caller, not by this predicate,
+    # and the price still has to clear the entry-spacing rule
+    gs = {"grids": grids, "mid_idx": mid_idx, "levels": 8,
+          "spread": 0.05085238087132187,
+          "filled": {4: {"price": 50840.3351}, 2: {"price": 49769.6431},
+                     1: {"price": 48957.4545}}}
+    assert main._grid_entry_spacing_ok(gs, 0, back) is True      # 48,181 <= 48,311
+    assert main._grid_entry_spacing_ok(gs, 0, 48350.0) is False  # too close to 48,957
+    print("PASS test_bottom_rung_still_fills_when_price_is_under_the_ladder")
+
+
 if __name__ == '__main__':
     test_drop_through_recovery_logic()
     test_gap_fill_logic()
     test_place_order_duplicate_guard_with_grid_idx()
+    test_bottom_rung_still_fills_when_price_is_under_the_ladder()

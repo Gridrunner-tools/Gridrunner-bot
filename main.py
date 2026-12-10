@@ -2509,6 +2509,30 @@ def _init_grid_pair(pair):
         "drop_through_low": price, "drop_through_levels": [],
     }
 
+def _grid_buy_rung_hit(grids, i, price, crossed=None):
+    """True when buy rung `i` is live at this price.
+
+    A rung is live three ways: the price sits inside its band, an upward tick
+    crossed it, or the price has fallen under the whole ladder and this is the
+    bottom rung. The third case closes the dead zone the owner hit on
+    2026-12-10: under grids[0] no band contains the price and no crossing can
+    be detected (a crossed level must be <= price), while the ladder only
+    extends at grids[0]*0.98 - so between those two the grid bought nothing,
+    through a $825 fall and the bounce back up.
+    """
+    try:
+        if not grids or i < 0 or i >= len(grids):
+            return False
+        price = float(price)
+        if i == 0 and price < grids[0]:
+            return True
+        if i + 1 < len(grids) and grids[i] <= price < grids[i + 1]:
+            return True
+    except (TypeError, ValueError):
+        return False
+    return i in (crossed or ())
+
+
 def _grid_crossed_buy_indices(grids, mid_idx, filled, previous_price, price):
     """Return unfilled buy levels crossed on an upward tick of the final grid."""
     if price <= 0 or (previous_price is not None and price < previous_price):
@@ -4021,8 +4045,7 @@ def run_grid(sid=None):
                 min_order = max(5.0, float(cfg.get("min_order_usdc", 5)))  # $5 minimum per grid level
                 size = max(min_order, effective_bal*cfg["risk_pct"]/100/levels)  # no max_pos ceiling (owner 2026-12-07)
                 for i,g in enumerate(grids[:-1]):
-                    ng = grids[i+1]
-                    if (g <= price < ng) or (i in crossed_buy_indices):
+                    if _grid_buy_rung_hit(grids, i, price, crossed_buy_indices):
                         is_buy_zone = i <= mid_idx
                         # ── BUY ZONE: trailing buy (buy on bounce) ──
                         if is_buy_zone:
